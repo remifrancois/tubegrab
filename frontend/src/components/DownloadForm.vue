@@ -1,20 +1,48 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
-import { useStore, toast } from '../composables/useStore'
+import { useStore, toast, loadPrefs, savePrefs } from '../composables/useStore'
 import { FORMATS, VIDEO_QUALITIES, AUDIO_QUALITIES, LIVE_INFO, cleanUrl, formatBytes, formatDuration } from '../utils'
 import Icon from './Icon.vue'
 
-const { preview, createJobs } = useStore()
+const { preview, createJobs, jobs, files } = useStore()
 const step = ref(1)              // 1 = add links, 2 = review & confirm
 const urls = ref('')
 const items = ref([])
-const format = ref('mp4')
-const quality = ref('best')
+
+// ---- remembered choices (localStorage) ----
+const prefs = loadPrefs()
+const format = ref(FORMATS.some((f) => f.value === prefs.format) ? prefs.format : 'mp4')
+const audioFmt = ['mp3', 'm4a'].includes(format.value)
+const quality = ref((audioFmt ? AUDIO_QUALITIES : VIDEO_QUALITIES).some((q) => q.value === prefs.quality) ? prefs.quality : 'best')
+const embed = ref(prefs.embed !== false)                 // tags + chapters + cover art (default on)
+const subsOn = ref(prefs.subsOn === true)
+const subsLangs = ref(typeof prefs.subsLangs === 'string' && /^[A-Za-z0-9*.,_-]{1,60}$/.test(prefs.subsLangs) ? prefs.subsLangs : 'en.*,fr.*')
 const loading = ref(false)
 const busy = ref(false)
 
 const isAudio = computed(() => ['mp3', 'm4a'].includes(format.value))
-watch(isAudio, () => { quality.value = 'best' })
+watch(isAudio, () => { quality.value = 'best'; savePrefs({ quality: 'best' }) })
+// Quality is saved only when the user picks it (an automatic fallback for a low-res video must not overwrite it).
+watch([format, embed, subsOn, subsLangs], () => {
+  savePrefs({ format: format.value, embed: embed.value, subsOn: subsOn.value, subsLangs: subsLangs.value })
+})
+
+const QUALITY_HINT = {
+  video: 'Best = the highest resolution available (then the highest frame rate). Expect the largest files.',
+  audio: 'Best = the highest audio quality available (variable bitrate, about 245 kbps for MP3). YouTube audio is only ~128–160 kbps at the source, so 192 kbps is usually enough.',
+}
+const qualityHint = computed(() => (quality.value === 'best' ? (isAudio.value ? QUALITY_HINT.audio : QUALITY_HINT.video) : ''))
+const subsValid = computed(() => /^[A-Za-z0-9*.,_-]{1,60}$/.test(subsLangs.value.trim()))
+
+// ---- duplicate detection: same video already in the library or being downloaded ----
+const ACTIVE = ['held', 'paused', 'queued', 'fetching', 'downloading', 'processing']
+function duplicate(i) {
+  if (!i.ok || !i.id) return ''
+  const f = files.value.find((x) => x.video_id === i.id)
+  if (f) return `Already in your library: ${f.name}`
+  if (jobs.value.some((j) => j.video_id === i.id && ACTIVE.includes(j.status))) return 'Already in the download list'
+  return ''
+}
 
 const cleaned = ref(0)   // how many links were shortened by the last paste
 const list = computed(() => [...new Set(urls.value.split('\n').map((u) => cleanUrl(u)).filter(Boolean))])
@@ -57,7 +85,12 @@ function estimate(i) {
   }
   const limit = quality.value === 'best' ? Infinity : Number(quality.value)
   const h = i.heights.find((x) => x.height <= limit) || i.heights[i.heights.length - 1]
-  return h ? h.size + i.audio_size : 0
+  if (!h) return 0
+  // MP4 prefers H.264/AV1 + AAC, MKV takes the best codecs (usually AV1/VP9 + Opus): sizes differ.
+  const mkv = format.value === 'mkv'
+  const video = (mkv ? h.size_mkv : h.size_mp4) || h.size
+  const audio = (mkv ? i.audio_size_mkv : i.audio_size_mp4) || i.audio_size
+  return video + audio
 }
 const total = computed(() => okItems.value.reduce((n, i) => n + estimate(i), 0))
 
@@ -83,7 +116,10 @@ async function confirm(hold = false) {
   try {
     await createJobs(okItems.value.map((i) => ({
       url: i.url, live_mode: liveMode(i), title: i.title, uploader: i.uploader, duration: i.duration_string || '',
-    })), format.value, quality.value, hold)
+    })), format.value, quality.value, hold, {
+      embed: embed.value,
+      subs: subsOn.value && !isAudio.value && subsValid.value ? subsLangs.value.trim() : '',
+    })
     urls.value = ''; items.value = []; step.value = 1
   } catch (e) {
     toast(e.message, 'error')
@@ -111,9 +147,10 @@ async function confirm(hold = false) {
       <form v-if="step === 1" key="s1" class="p-5 sm:p-7" @submit.prevent="fetchInfo">
         <label for="urls" class="mb-2 flex items-center gap-2 text-sm font-semibold text-navy-900">
           <Icon name="link" class="size-4 text-navy-500" /> YouTube links
-          <span class="font-normal text-navy-400">— one per line (max 10)</span>
+          <span class="font-normal text-navy-400">— one per line (max 10) · <kbd class="rounded border border-navy-200 bg-navy-50 px-1 text-[11px]">Ctrl/⌘ + Enter</kbd> to fetch</span>
         </label>
         <textarea id="urls" v-model="urls" rows="3" spellcheck="false" @paste="onPaste" @input="cleaned = 0"
+                  @keydown.ctrl.enter.prevent="fetchInfo" @keydown.meta.enter.prevent="fetchInfo"
                   placeholder="https://www.youtube.com/watch?v=…   (videos, live streams and live replays)"
                   :aria-invalid="invalid.length > 0"
                   class="w-full resize-y rounded-xl border border-navy-100 bg-navy-50/50 px-4 py-3 text-sm text-navy-950 placeholder:text-navy-300 transition focus:border-navy-500 focus:bg-white focus:ring-4 focus:ring-navy-500/15 focus:outline-none aria-invalid:border-red-400 aria-invalid:ring-red-400/15"></textarea>
@@ -159,6 +196,9 @@ async function confirm(hold = false) {
                     <span v-if="estimate(i)" class="font-medium text-navy-700">≈ {{ formatBytes(estimate(i)) }}</span>
                   </div>
                   <p v-if="LIVE_INFO[i.live_status]" class="mt-1.5 text-xs text-navy-500">{{ LIVE_INFO[i.live_status].hint }}</p>
+                  <p v-if="duplicate(i)" class="mt-1.5 flex items-start gap-1.5 text-xs font-medium text-amber-700" role="status">
+                    <Icon name="alert" class="mt-px size-3.5 shrink-0" /><span class="break-all">{{ duplicate(i) }}. You can still download it again.</span>
+                  </p>
                 </template>
                 <template v-else>
                   <h3 class="text-sm font-semibold text-red-700">Can’t download this link</h3>
@@ -191,9 +231,34 @@ async function confirm(hold = false) {
             <legend class="mb-2 text-sm font-semibold text-navy-900">{{ isAudio ? 'Audio bitrate' : 'Video quality' }}</legend>
             <div class="flex flex-wrap gap-2">
               <label v-for="q in qualities" :key="q.value" class="cursor-pointer">
-                <input v-model="quality" type="radio" name="quality" :value="q.value" class="peer sr-only" />
-                <span class="inline-block rounded-full border border-navy-100 px-4 py-1.5 text-sm font-medium text-navy-700 transition hover:border-navy-400 hover:bg-navy-50 peer-checked:border-navy-700 peer-checked:bg-navy-700 peer-checked:text-white peer-focus-visible:ring-4 peer-focus-visible:ring-navy-500/30">{{ q.label }}</span>
+                <input v-model="quality" type="radio" name="quality" :value="q.value" class="peer sr-only" @change="savePrefs({ quality: q.value })" />
+                <span :title="q.value === 'best' ? (isAudio ? QUALITY_HINT.audio : QUALITY_HINT.video) : ''" class="inline-block rounded-full border border-navy-100 px-4 py-1.5 text-sm font-medium text-navy-700 transition hover:border-navy-400 hover:bg-navy-50 peer-checked:border-navy-700 peer-checked:bg-navy-700 peer-checked:text-white peer-focus-visible:ring-4 peer-focus-visible:ring-navy-500/30">{{ q.label }}</span>
               </label>
+            </div>
+            <p v-if="qualityHint" class="mt-2 text-xs text-navy-500">{{ qualityHint }}</p>
+          </fieldset>
+
+          <fieldset class="mt-6">
+            <legend class="mb-2 text-sm font-semibold text-navy-900">Options</legend>
+            <label class="flex cursor-pointer items-start gap-2.5 text-sm text-navy-800">
+              <input v-model="embed" type="checkbox" class="mt-0.5 size-4 accent-navy-700" />
+              <span>Embed metadata, thumbnail and chapters
+                <span class="block text-xs text-navy-400">Title, artist and cover art are written into the file. Adds one extra ffmpeg pass (a few minutes for very large files).</span>
+              </span>
+            </label>
+            <div v-if="!isAudio" class="mt-3">
+              <label class="flex cursor-pointer items-start gap-2.5 text-sm text-navy-800">
+                <input v-model="subsOn" type="checkbox" class="mt-0.5 size-4 accent-navy-700" />
+                <span>Embed subtitles
+                  <span class="block text-xs text-navy-400">Only subtitles that exist for the video are added (none is not an error).</span>
+                </span>
+              </label>
+              <div v-if="subsOn" class="mt-2 ml-6">
+                <label for="subs-langs" class="text-xs font-medium text-navy-600">Languages (comma separated, <code>*</code> allowed)</label>
+                <input id="subs-langs" v-model="subsLangs" type="text" spellcheck="false" maxlength="60" :aria-invalid="!subsValid"
+                       class="mt-1 block w-full max-w-xs rounded-lg border border-navy-100 px-3 py-1.5 font-mono text-sm focus:border-navy-500 focus:ring-4 focus:ring-navy-500/15 focus:outline-none aria-invalid:border-red-400" />
+                <p v-if="!subsValid" class="mt-1 text-xs text-red-600">Use letters, digits and , . * - _ only (example: en.*,fr.*).</p>
+              </div>
             </div>
           </fieldset>
         </template>

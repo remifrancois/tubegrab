@@ -5,7 +5,7 @@ import JobCard from '../components/JobCard.vue'
 import Icon from '../components/Icon.vue'
 
 const { jobs, clearFinished } = useStore()
-const ACTIVE = ['held', 'queued', 'fetching', 'downloading', 'processing']
+const ACTIVE = ['held', 'paused', 'queued', 'fetching', 'downloading', 'processing']
 const finished = computed(() => jobs.value.filter((j) => !ACTIVE.includes(j.status)))
 </script>
 

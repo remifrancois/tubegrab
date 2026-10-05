@@ -5,9 +5,10 @@ import DownloadForm from '../components/DownloadForm.vue'
 import JobCard from '../components/JobCard.vue'
 import Icon from '../components/Icon.vue'
 
-const { jobs } = useStore()
-const ACTIVE = ['held', 'queued', 'fetching', 'downloading', 'processing']
+const { jobs, startAll } = useStore()
+const ACTIVE = ['held', 'paused', 'queued', 'fetching', 'downloading', 'processing']
 const attention = computed(() => jobs.value.filter((j) => ['error', 'cancelled'].includes(j.status)))
+const heldCount = computed(() => jobs.value.filter((j) => j.status === 'held').length)
 const active = computed(() => [...jobs.value].filter((j) => ACTIVE.includes(j.status)).sort((a, b) => a.id - b.id))
 </script>
 
@@ -31,9 +32,15 @@ const active = computed(() => [...jobs.value].filter((j) => ACTIVE.includes(j.st
       </section>
 
       <section aria-labelledby="h-active">
-        <h2 id="h-active" class="mb-3 flex items-center gap-2 text-lg font-semibold text-navy-900">
-          In progress <span v-if="active.length" class="rounded-full bg-navy-800 px-2 py-0.5 text-xs text-white">{{ active.length }}</span>
-        </h2>
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 id="h-active" class="flex items-center gap-2 text-lg font-semibold text-navy-900">
+            In progress <span v-if="active.length" class="rounded-full bg-navy-800 px-2 py-0.5 text-xs text-white">{{ active.length }}</span>
+          </h2>
+          <button v-if="heldCount" type="button" @click="startAll().catch(() => {})"
+                  class="inline-flex items-center gap-1.5 rounded-lg bg-navy-800 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-navy-700">
+            <Icon name="play" class="size-4" /> Start all ({{ heldCount }} on hold)
+          </button>
+        </div>
         <TransitionGroup v-if="active.length" name="list" tag="div" class="space-y-3"><JobCard v-for="j in active" :key="j.id" :job="j" /></TransitionGroup>
         <p v-else class="rounded-2xl border-2 border-dashed border-navy-200 bg-white/60 py-10 text-center text-sm text-navy-400">
           <Icon name="download" class="mx-auto mb-2 size-8 text-navy-300" />No active downloads. Finished ones are in History and Library.

@@ -4,7 +4,7 @@ import { useStore } from '../composables/useStore'
 import Icon from './Icon.vue'
 
 const props = defineProps({ job: { type: Object, required: true } })
-const { cancel, retry, stop, start, deleteJob } = useStore()
+const { cancel, retry, stop, start, pause, deleteJob } = useStore()
 const confirmDel = ref(false)
 function del() {
   if (!confirmDel.value) { confirmDel.value = true; setTimeout(() => { confirmDel.value = false }, 3000); return }
@@ -12,6 +12,9 @@ function del() {
 }
 
 const held = computed(() => props.job.status === 'held')
+const paused = computed(() => props.job.status === 'paused')
+const canPause = computed(() => !props.job.live && ['fetching', 'downloading'].includes(props.job.status))
+const retrying = computed(() => props.job.retry > 0 && (running.value || props.job.status === 'queued'))
 const running = computed(() => ['fetching', 'downloading', 'processing'].includes(props.job.status))
 const streaming = computed(() => props.job.indeterminate && props.job.status === 'downloading')
 const recording = computed(() => props.job.live && props.job.status === 'downloading')
@@ -20,6 +23,7 @@ const thumb = computed(() => props.job.video_id ? `https://i.ytimg.com/vi/${prop
 const title = computed(() => props.job.title || props.job.url)
 const badge = computed(() => ({
   held: ['On hold', 'bg-amber-100 text-amber-800'],
+  paused: ['Paused', 'bg-amber-100 text-amber-800'],
   queued: ['Queued', 'bg-navy-100 text-navy-700'],
   fetching: ['Fetching', 'bg-navy-100 text-navy-700'],
   downloading: ['Downloading', 'bg-blue-100 text-blue-800'],
@@ -31,7 +35,7 @@ const badge = computed(() => ({
 // Solid colors only: the unlayered .progress-stripes rule overrides any bg-gradient-* utility,
 // which is why the fill used to be transparent (grey bar) while downloading.
 const barColor = computed(() => ({
-  error: 'bg-red-500', cancelled: 'bg-slate-400',
+  error: 'bg-red-500', cancelled: 'bg-slate-400', paused: 'bg-amber-400',
 }[props.job.status] || 'bg-emerald-500'))
 const qLabel = computed(() => {
   const q = props.job.quality
@@ -61,7 +65,8 @@ const qLabel = computed(() => {
           <span v-if="job.live" class="flex items-center gap-1 rounded-md bg-red-600 px-2 py-0.5 font-semibold text-white"><span :class="['size-1.5 rounded-full bg-white', recording && 'animate-pulse']"></span>LIVE</span>
           <span class="rounded-md bg-navy-900 px-2 py-0.5 font-semibold text-white uppercase">{{ job.format }}</span>
           <span class="rounded-md bg-navy-50 px-2 py-0.5 font-medium text-navy-700">{{ qLabel }}</span>
-          <span v-if="live || held || job.status === 'error'" class="text-navy-500">· {{ job.stage }}</span>
+          <span v-if="retrying" class="rounded-md bg-amber-100 px-2 py-0.5 font-semibold text-amber-800" :title="`Automatic retry ${job.retry} of ${job.max_retries}`">Retry {{ job.retry }}/{{ job.max_retries }}</span>
+          <span v-if="live || held || paused || job.status === 'error'" class="text-navy-500">· {{ job.stage }}</span>
         </div>
 
         <div class="mt-3">
@@ -90,7 +95,11 @@ const qLabel = computed(() => {
       </div>
     </div>
 
-    <div v-if="live || held || ['error', 'cancelled'].includes(job.status)" class="mt-3 flex justify-end gap-2">
+    <div v-if="live || held || paused || ['error', 'cancelled'].includes(job.status)" class="mt-3 flex justify-end gap-2">
+      <button v-if="canPause" type="button" @click="pause(job.id).catch(() => {})"
+              class="inline-flex items-center gap-1.5 rounded-lg border border-navy-100 px-3 py-1.5 text-xs font-semibold text-navy-700 transition hover:border-amber-300 hover:bg-amber-50 hover:text-amber-800">
+        <Icon name="pause" class="size-4" /> Pause
+      </button>
       <button v-if="recording" type="button" @click="stop(job.id)"
               class="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-red-700">
         <Icon name="stop" class="size-4" /> Stop &amp; save
@@ -105,9 +114,9 @@ const qLabel = computed(() => {
                 title="Remove this download and its partial files">
           <Icon name="trash" class="size-4" /> {{ confirmDel ? 'Confirm delete?' : 'Delete' }}
         </button>
-        <button v-if="held" type="button" @click="start(job.id)"
+        <button v-if="held || paused" type="button" @click="start(job.id)"
                 class="inline-flex items-center gap-1.5 rounded-lg bg-navy-800 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-navy-700">
-          <Icon name="play" class="size-4" /> Start
+          <Icon name="play" class="size-4" /> {{ paused ? 'Resume' : 'Start' }}
         </button>
         <button v-else type="button" @click="retry(job.id)"
                 class="inline-flex items-center gap-1.5 rounded-lg bg-navy-800 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-navy-700">

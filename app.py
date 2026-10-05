@@ -61,6 +61,8 @@ PERMANENT_ERR_RE = re.compile(
     r"not available in your country|requested format is not available|age[- ]restricted|"
     r"unsupported url|no space left|disk full|not enough disk", re.I)
 shutting_down = False
+SUBS_RE = re.compile(r"[A-Za-z0-9*.,_-]{1,60}")   # yt-dlp --sub-langs value: en,fr.* ...
+MEDIA_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".mp3", ".m4a", ".opus", ".ogg", ".wav", ".flac", ".aac"}
 
 jobs = {}        # id -> public job dict
 procs = {}       # id -> Popen (internal)
@@ -143,7 +145,7 @@ def keep_awake(pid):
             pass
 
 
-def build_cmd(url, fmt, quality, live_mode=None):
+def build_cmd(url, fmt, quality, live_mode=None, embed=False, subs=""):
     cmd = [YTDLP, "--newline", "--no-playlist", "--restrict-filenames", "--no-simulate", "--no-quiet",
            "--print", "before_dl:META\t%(title)s\t%(uploader)s\t%(duration_string)s\t%(duration)s"
                       "\t%(filesize,filesize_approx)s",
@@ -155,6 +157,10 @@ def build_cmd(url, fmt, quality, live_mode=None):
            "--retry-sleep", "http:exp=1:60", "--retry-sleep", "fragment:exp=1:60"]
     if not live_mode:
         cmd += ["--http-chunk-size", "10M"]   # small ranged requests: no YouTube throttling, cheap resume
+        if embed:   # tags, chapters and cover art written into the file (one extra ffmpeg pass)
+            cmd += ["--embed-metadata", "--embed-chapters", "--embed-thumbnail"]
+        if subs and fmt in ("mp4", "mkv"):
+            cmd += ["--sub-langs", subs, "--embed-subs"]   # implies writing them; temp files are removed
     if live_mode:
         # Live recording: use ffmpeg so that "Stop & save" can finalize cleanly.
         cmd += ["--downloader", "ffmpeg", "--hls-use-mpegts"]
@@ -218,7 +224,8 @@ def finalize_recording(job):
 def run_job(job):
     jid = job["id"]
     live_mode = job.get("live_mode")
-    cmd = build_cmd(job["url"], job["format"], job["quality"], live_mode)
+    cmd = build_cmd(job["url"], job["format"], job["quality"], live_mode,
+                    job.get("embed", False), job.get("subs", ""))
     log(f"[job {jid}] START {' '.join(cmd[1:])}")
     streams, stream_idx = 1, 0
     audio_only = job["format"] in ("mp3", "m4a")
@@ -239,6 +246,8 @@ def run_job(job):
         line = raw.strip()
         if not line:
             continue
+        if job.get("_pausing"):   # pause requested before/while the process started
+            kill_group(p.pid)
         if time.time() - last_disk > 15:   # guard the disk during multi-hour downloads
             last_disk = time.time()
             if free_bytes() < MIN_FREE_BYTES // 2:
@@ -324,8 +333,10 @@ def run_job(job):
         elif line.startswith(("frame=", "size=", "Press [q]")) or "] Opening '" in line \
                 or line.startswith("Last message repeated"):
             continue  # ffmpeg chatter
-        elif line.startswith(("[Merger]", "[ExtractAudio]", "[VideoConvertor]")):
-            update(job, status="processing", stage="Merging / converting with ffmpeg",
+        elif line.startswith(("[Merger]", "[ExtractAudio]", "[VideoConvertor]", "[Metadata]",
+                              "[EmbedThumbnail]", "[EmbedSubtitle]", "[ThumbnailsConvertor]",
+                              "[ModifyChapters]", "[FixupM4a]", "[FixupM3u8]")):
+            update(job, status="processing", stage="Processing with ffmpeg (merge, tags, cover)",
                    percent=99.9, speed="", eta="")
         if line.startswith("ERROR"):
             err_lines.append(line)
@@ -336,7 +347,11 @@ def run_job(job):
     if shutting_down:
         return  # server is stopping: keep the job's state, it is resumed automatically on next start
     job.pop("_pid", None)
-    if job["status"] == "cancelled":
+    if job.pop("_pausing", None) and job["status"] != "cancelled":
+        # Paused: the process was stopped, the .part files stay; "Resume" continues from them.
+        update(job, status="paused", stage="Paused", speed="", eta="")
+        log(f"[job {jid}] PAUSED")
+    elif job["status"] == "cancelled":
         log(f"[job {jid}] CANCELLED")
     elif job.get("_abort"):
         update(job, status="error", stage="Failed", speed="", eta="", finished=time.time(),
@@ -369,7 +384,8 @@ def run_job(job):
             attempts += 1
             delay = RETRY_BACKOFF_S * attempts
             job["_attempts"] = attempts
-            update(job, status="queued", speed="", eta="", error="",
+            update(job, status="queued", speed="", eta="", error="", retry=attempts,
+                   max_retries=MAX_AUTO_RETRIES,
                    stage=f"Problem, retrying in {delay}s (attempt {attempts}/{MAX_AUTO_RETRIES})")
             log(f"[job {jid}] RETRY {attempts}/{MAX_AUTO_RETRIES} in {delay}s after: {msg}")
             t = threading.Timer(delay, work_q.put, args=(jid,))
@@ -389,7 +405,19 @@ def worker():
             with jobs_lock:  # atomic claim so two workers never run the same job
                 job = jobs.get(jid)
                 if job and job["status"] == "queued":
-                    job["status"] = "fetching"
+                    busy = job["video_id"] and any(
+                        o is not job and o["video_id"] == job["video_id"]
+                        and o["status"] in ("fetching", "downloading", "processing")
+                        for o in jobs.values())
+                    if busy:
+                        # Same video already downloading (another format / duplicate): wait, so the
+                        # two jobs never share .part, thumbnail or subtitle files.
+                        t = threading.Timer(5, work_q.put, args=(jid,))
+                        t.daemon = True
+                        t.start()
+                        job = None
+                    else:
+                        job["status"] = "fetching"
                 else:
                     job = None
             if job:
@@ -410,7 +438,8 @@ def partial_files(job):
     out = []
     for f in VIDEO_DIR.iterdir():
         if f"[{vid}]" in f.name and f.is_file() and (
-                f.name.endswith((".part", ".ytdl")) or ".part-Frag" in f.name
+                f.name.endswith((".part", ".ytdl", ".vtt", ".srt", ".webp", ".jpg", ".png"))
+                or ".part-Frag" in f.name
                 or re.search(r"\.f\d+\.\w+$", f.name) or f.name.startswith("tmp_")):
             out.append(f)
     return out
@@ -427,6 +456,7 @@ def retry_job(jid):
         job.pop("_stopping", None)
         job.pop("_abort", None)
         job["_attempts"] = 0
+        job["retry"] = 0
     log(f"[job {jid}] RESTARTED")
     work_q.put(jid)
     notify()
@@ -523,7 +553,7 @@ def state_saver():
         time.sleep(2)
 
 
-def add_job(url, fmt, quality, live_mode=None, hold=False, meta=None):
+def add_job(url, fmt, quality, live_mode=None, hold=False, meta=None, embed=False, subs=""):
     """Create a job. With hold=True it is only added to the list ("On hold") until start_job()."""
     global _next_id
     m = ID_RE.search(url)
@@ -539,10 +569,12 @@ def add_job(url, fmt, quality, live_mode=None, hold=False, meta=None):
                      "duration": meta.get("duration", ""), "percent": 0.0, "stream_percent": 0.0,
                      "size": "", "speed": "", "eta": "", "error": "",
                      "live": bool(live_mode), "live_mode": live_mode or "", "elapsed": "",
-                     "indeterminate": False,
+                     "indeterminate": False, "embed": bool(embed), "subs": subs or "",
+                     "retry": 0, "max_retries": MAX_AUTO_RETRIES,
                      "created": time.time(), "started": None, "finished": None}
         job = jobs[jid]
-    log(f"[job {jid}] {'HELD' if hold else 'QUEUED'} {url} fmt={fmt} quality={quality} live={live_mode or '-'}")
+    log(f"[job {jid}] {'HELD' if hold else 'QUEUED'} {url} fmt={fmt} quality={quality} "
+        f"live={live_mode or '-'} embed={bool(embed)} subs={subs or '-'}")
     if not hold:
         work_q.put(jid)
     notify()
@@ -550,14 +582,36 @@ def add_job(url, fmt, quality, live_mode=None, hold=False, meta=None):
 
 
 def start_job(jid):
-    """Release a held job into the download queue."""
+    """Release a held job into the queue, or resume a paused one."""
     with jobs_lock:
         job = jobs.get(jid)
-        if not job or job["status"] != "held":
+        if not job or job["status"] not in ("held", "paused"):
             return False
-        job.update(status="queued", stage="Waiting in queue")
-    log(f"[job {jid}] QUEUED (released from hold)")
+        was = job["status"]
+        job.update(status="queued", stage="Waiting in queue", retry=0)
+        job["_attempts"] = 0
+    log(f"[job {jid}] QUEUED ({'resumed from pause' if was == 'paused' else 'released from hold'})")
     work_q.put(jid)
+    notify()
+    return True
+
+
+def start_all():
+    with jobs_lock:
+        ids = sorted(j["id"] for j in jobs.values() if j["status"] == "held")
+    return [i for i in ids if start_job(i)]
+
+
+def pause_job(jid):
+    """Stop a running (non-live) download but keep its partial files so it can be resumed."""
+    with jobs_lock:
+        job, p = jobs.get(jid), procs.get(jid)
+        if not job or job.get("live") or job["status"] not in ("fetching", "downloading"):
+            return False
+        job["_pausing"] = True
+        job.update(stage="Pausing…", speed="", eta="")
+    if p:
+        kill_group(p.pid)
     notify()
     return True
 
@@ -669,7 +723,7 @@ def lib_add_from_job(job):
 
 def _is_media(p):
     return (p.is_file() and not p.name.startswith((".", "tmp_"))
-            and p.suffix not in (".part", ".ytdl", ".tmp") and ".part-Frag" not in p.name)
+            and p.suffix.lower() in MEDIA_EXTS and ".part-Frag" not in p.name)
 
 
 def lib_reconcile():
@@ -708,6 +762,33 @@ def lib_remove(name):
             _lib_save_locked()
 
 
+def lib_rename(old, new_base):
+    """Rename a library file (the extension is kept). Returns (new_name, error)."""
+    src = (VIDEO_DIR / old).resolve()
+    if VIDEO_DIR.resolve() not in src.parents or not _is_media(src):
+        return None, "File not found"
+    ext = src.suffix
+    base = (new_base or "").strip()
+    if base.lower().endswith(ext.lower()):
+        base = base[:-len(ext)].rstrip()
+    if (not base or len(base) > 180 or base.startswith(".") or base in (".", "..")
+            or re.search(r"[/\\\x00-\x1f]", base)):
+        return None, "Invalid name (no slashes, cannot start with a dot, max 180 characters)"
+    dst = VIDEO_DIR / (base + ext)
+    if dst.exists() and not dst.samefile(src):
+        return None, "A file with this name already exists"
+    with lib_lock:
+        if old not in library:
+            return None, "File not found in the library"
+        os.rename(src, dst)
+        entry = library.pop(old)
+        entry["name"] = dst.name
+        library[dst.name] = entry
+        _lib_save_locked()
+    log(f"[files] RENAMED {old} -> {dst.name}")
+    return dst.name, None
+
+
 def lib_list():
     lib_reconcile()
     with lib_lock:
@@ -734,6 +815,16 @@ def tail_lines(n=500):
     return lines[-n:], len(data)
 
 
+VCODEC_ORDER = ("av01", "vp09.02", "vp09", "vp9", "hev1", "hvc1", "hevc", "avc1", "vp8")   # yt-dlp default
+
+
+def _vrank(vcodec):
+    for i, prefix in enumerate(VCODEC_ORDER):
+        if vcodec.startswith(prefix):
+            return i
+    return len(VCODEC_ORDER)
+
+
 def _size(f, duration):
     sz = f.get("filesize") or f.get("filesize_approx")
     if not sz and f.get("tbr") and duration:
@@ -758,13 +849,33 @@ def fetch_preview(url):
     except ValueError:
         return {"url": url, "ok": False, "error": "Unexpected response from yt-dlp"}
     dur = info.get("duration") or 0
-    by_height, audio = {}, 0
+    # Per resolution, track the formats yt-dlp would pick for each container:
+    #  - MP4 sorts "ext:mp4:m4a": mp4-compatible video (H.264 / AV1) + m4a audio
+    #  - MKV sorts "vcodec,acodec": best codec (AV1 > VP9 > H.265 > H.264) + best audio (Opus)
+    by_height, audio_all = {}, []
     for f in info.get("formats") or []:
         h, sz = f.get("height"), _size(f, dur)
-        if f.get("vcodec") not in (None, "none") and h:
-            by_height[h] = max(by_height.get(h, 0), sz)
-        elif f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none"):
-            audio = max(audio, sz)
+        vc, ac = f.get("vcodec") or "none", f.get("acodec") or "none"
+        if vc != "none" and h:
+            by_height.setdefault(h, []).append((sz, vc, f.get("ext") or ""))
+        elif ac != "none" and vc == "none":
+            audio_all.append((sz, ac, f.get("ext") or ""))
+
+    def pick_video(cands, fmt):
+        if fmt == "mp4":
+            pool = [c for c in cands if c[2] == "mp4"] or cands
+        else:
+            best = min(_vrank(c[1]) for c in cands)
+            pool = [c for c in cands if _vrank(c[1]) == best]
+        return max(c[0] for c in pool)
+
+    def pick_audio(fmt):
+        if not audio_all:
+            return 0
+        pool = [c for c in audio_all if c[2] == "m4a"] if fmt == "mp4" else \
+            [c for c in audio_all if c[1].startswith("opus")]
+        return max(c[0] for c in (pool or audio_all))
+
     vid = info.get("id") or ""
     return {
         "url": url, "ok": True, "id": vid, "title": info.get("title") or "",
@@ -773,8 +884,12 @@ def fetch_preview(url):
         "upload_date": info.get("upload_date") or "", "view_count": info.get("view_count"),
         "live_status": info.get("live_status") or "not_live",   # not_live|is_live|was_live|is_upcoming|post_live
         "release_timestamp": info.get("release_timestamp"),
-        "heights": [{"height": h, "size": by_height[h]} for h in sorted(by_height, reverse=True)],
-        "audio_size": audio,
+        "heights": [{"height": h, "size": max(c[0] for c in by_height[h]),
+                     "size_mp4": pick_video(by_height[h], "mp4"),
+                     "size_mkv": pick_video(by_height[h], "mkv")}
+                    for h in sorted(by_height, reverse=True)],
+        "audio_size": max((c[0] for c in audio_all), default=0),
+        "audio_size_mp4": pick_audio("mp4"), "audio_size_mkv": pick_audio("mkv"),
     }
 
 
@@ -912,16 +1027,20 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/jobs":
             return self._create_jobs()
-        m = re.fullmatch(r"/api/jobs/(\d+)/(cancel|retry|stop|start)", path)
+        m = re.fullmatch(r"/api/jobs/(\d+)/(cancel|retry|stop|start|pause)", path)
         if m:
             jid, action = int(m.group(1)), m.group(2)
             if action == "cancel":
                 return self._json({"ok": cancel_job(jid)})
             if action == "stop":
                 return self._json({"ok": stop_job(jid)})
+            if action == "pause":
+                if not pause_job(jid):
+                    return self._err(400, "Only a running download (not a live recording) can be paused")
+                return self._json({"ok": True})
             if action == "start":
                 if not start_job(jid):
-                    return self._err(400, "Only jobs on hold can be started")
+                    return self._err(400, "Only jobs on hold or paused can be started")
                 return self._json({"ok": True})
             job = retry_job(jid)
             if not job:
@@ -929,6 +1048,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True})
         if path == "/api/preview":
             return self._preview()
+        if path == "/api/files/rename":
+            body = self._body()
+            if not isinstance(body, dict) or not isinstance(body.get("name"), str) \
+                    or not isinstance(body.get("new_name"), str):
+                return self._err(400, "Provide name and new_name")
+            lib_reconcile()
+            new, err = lib_rename(body["name"], body["new_name"])
+            if err:
+                return self._err(400 if err != "File not found" else 404, err)
+            return self._json({"ok": True, "name": new})
+        if path == "/api/jobs/start-all":
+            return self._json({"ok": True, "started": start_all()})
         if path == "/api/jobs/clear":
             with jobs_lock:
                 for k in [k for k, j in jobs.items() if j["status"] == "done"]:
@@ -995,7 +1126,12 @@ class Handler(BaseHTTPRequestHandler):
         if not clean:
             return self._err(400, "No URLs provided")
         hold = body.get("hold") is True   # "Add to queue": listed as "On hold", started manually
-        self._json({"jobs": [add_job(u, fmt, quality, m, hold, meta) for u, m, meta in clean]}, 201)
+        embed = body.get("embed") is True   # tags + chapters + cover art inside the file
+        subs = body.get("subs") or ""       # subtitle languages to embed (video only), e.g. "en.*,fr.*"
+        if not isinstance(subs, str) or (subs and not SUBS_RE.fullmatch(subs)):
+            return self._err(400, "Invalid subtitle languages")
+        self._json({"jobs": [add_job(u, fmt, quality, m, hold, meta, embed, subs)
+                             for u, m, meta in clean]}, 201)
 
     def _events(self):
         self._sse_start()
