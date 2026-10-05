@@ -1,0 +1,24 @@
+# Downloaded media & runtime state
+videos/
+logs/
+data/
+download.log
+nohup.out
+*.mkv
+*.mp4
+*.mp3
+*.m4a
+*.webm
+*.part
+*.ytdl
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Python / OS
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+.env

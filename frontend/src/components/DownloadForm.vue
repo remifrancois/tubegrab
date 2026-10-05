@@ -1,0 +1,206 @@
+<script setup>
+import { computed, ref, watch } from 'vue'
+import { useStore, toast } from '../composables/useStore'
+import { FORMATS, VIDEO_QUALITIES, AUDIO_QUALITIES, LIVE_INFO, formatBytes, formatDuration } from '../utils'
+import Icon from './Icon.vue'
+
+const { preview, createJobs } = useStore()
+const step = ref(1)              // 1 = add links, 2 = review & confirm
+const urls = ref('')
+const items = ref([])
+const format = ref('mp4')
+const quality = ref('best')
+const loading = ref(false)
+const busy = ref(false)
+
+const isAudio = computed(() => ['mp3', 'm4a'].includes(format.value))
+watch(isAudio, () => { quality.value = 'best' })
+
+const list = computed(() => [...new Set(urls.value.split('\n').map((u) => u.trim()).filter(Boolean))])
+const YT = /^https?:\/\/(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\/\S+$/
+const invalid = computed(() => list.value.filter((u) => !YT.test(u)))
+const canFetch = computed(() => list.value.length && list.value.length <= 10 && !invalid.value.length && !loading.value)
+
+const okItems = computed(() => items.value.filter((i) => i.ok))
+const maxHeight = computed(() => Math.max(0, ...okItems.value.flatMap((i) => i.heights.map((h) => h.height))))
+const qualities = computed(() => {
+  if (isAudio.value) return AUDIO_QUALITIES
+  return VIDEO_QUALITIES.filter((q) => q.value === 'best' || !maxHeight.value || Number(q.value) <= maxHeight.value)
+})
+watch(qualities, (q) => { if (!q.some((x) => x.value === quality.value)) quality.value = 'best' })
+
+function liveMode(i) {
+  if (i.live_status === 'is_live') return 'record'
+  if (i.live_status === 'is_upcoming') return 'wait'
+  return null
+}
+
+function estimate(i) {
+  if (!i.ok || liveMode(i)) return 0
+  if (isAudio.value) {
+    const kbps = quality.value === 'best' ? 245 : Number(quality.value)
+    return (i.duration * kbps * 1000) / 8
+  }
+  const limit = quality.value === 'best' ? Infinity : Number(quality.value)
+  const h = i.heights.find((x) => x.height <= limit) || i.heights[i.heights.length - 1]
+  return h ? h.size + i.audio_size : 0
+}
+const total = computed(() => okItems.value.reduce((n, i) => n + estimate(i), 0))
+
+async function fetchInfo() {
+  if (!canFetch.value) return
+  loading.value = true
+  try {
+    items.value = await preview(list.value)
+    step.value = 2
+  } catch (e) {
+    toast(e.message, 'error')
+  } finally {
+    loading.value = false
+  }
+}
+
+function remove(url) { items.value = items.value.filter((i) => i.url !== url) }
+function back() { step.value = 1 }
+
+async function confirm(hold = false) {
+  if (!okItems.value.length || busy.value) return
+  busy.value = true
+  try {
+    await createJobs(okItems.value.map((i) => ({
+      url: i.url, live_mode: liveMode(i), title: i.title, uploader: i.uploader, duration: i.duration_string || '',
+    })), format.value, quality.value, hold)
+    urls.value = ''; items.value = []; step.value = 1
+  } catch (e) {
+    toast(e.message, 'error')
+  } finally {
+    busy.value = false
+  }
+}
+</script>
+
+<template>
+  <div class="animate-float-in rounded-2xl bg-white shadow-xl shadow-navy-900/5 ring-1 ring-navy-900/5">
+    <!-- stepper -->
+    <ol class="flex items-center gap-3 border-b border-navy-50 px-5 py-4 text-sm sm:px-7" aria-label="Steps">
+      <li v-for="(label, n) in ['Add links', 'Review & confirm']" :key="label" class="flex items-center gap-2">
+        <span :class="['grid size-6 place-items-center rounded-full text-xs font-bold transition-colors', step > n ? 'bg-emerald-500 text-white' : step === n + 1 ? 'bg-navy-800 text-white' : 'bg-navy-100 text-navy-400']">
+          <Icon v-if="step > n + 1" name="check" class="size-3.5" /><template v-else>{{ n + 1 }}</template>
+        </span>
+        <span :class="step === n + 1 ? 'font-semibold text-navy-900' : 'text-navy-400'">{{ label }}</span>
+        <span v-if="n === 0" class="mx-1 h-px w-8 bg-navy-100 sm:w-14"></span>
+      </li>
+    </ol>
+
+    <Transition name="fade" mode="out-in">
+      <!-- STEP 1 -->
+      <form v-if="step === 1" key="s1" class="p-5 sm:p-7" @submit.prevent="fetchInfo">
+        <label for="urls" class="mb-2 flex items-center gap-2 text-sm font-semibold text-navy-900">
+          <Icon name="link" class="size-4 text-navy-500" /> YouTube links
+          <span class="font-normal text-navy-400">— one per line (max 10)</span>
+        </label>
+        <textarea id="urls" v-model="urls" rows="3" spellcheck="false"
+                  placeholder="https://www.youtube.com/watch?v=…   (videos, live streams and live replays)"
+                  :aria-invalid="invalid.length > 0"
+                  class="w-full resize-y rounded-xl border border-navy-100 bg-navy-50/50 px-4 py-3 text-sm text-navy-950 placeholder:text-navy-300 transition focus:border-navy-500 focus:bg-white focus:ring-4 focus:ring-navy-500/15 focus:outline-none aria-invalid:border-red-400 aria-invalid:ring-red-400/15"></textarea>
+        <p v-if="invalid.length" class="mt-1.5 text-xs text-red-600">Not a valid YouTube URL: {{ invalid[0] }}</p>
+        <div class="mt-5 flex justify-end">
+          <button type="submit" :disabled="!canFetch"
+                  class="inline-flex items-center justify-center gap-2 rounded-xl bg-navy-800 px-6 py-3 text-sm font-semibold text-white shadow-lg shadow-navy-900/25 transition hover:-translate-y-0.5 hover:bg-navy-700 disabled:translate-y-0 disabled:cursor-not-allowed disabled:bg-navy-200 disabled:shadow-none">
+            <span v-if="loading" class="size-4 animate-spin rounded-full border-2 border-white/40 border-t-white"></span>
+            <Icon v-else name="link" class="size-5" />
+            {{ loading ? 'Fetching info…' : 'Fetch info' }}
+          </button>
+        </div>
+        <div v-if="loading" class="mt-5 space-y-3" aria-hidden="true">
+          <div v-for="n in Math.min(list.length, 3)" :key="n" class="flex animate-pulse gap-4">
+            <div class="aspect-video w-40 rounded-xl bg-navy-100"></div>
+            <div class="flex-1 space-y-2 py-2"><div class="h-4 w-3/4 rounded bg-navy-100"></div><div class="h-3 w-1/3 rounded bg-navy-50"></div></div>
+          </div>
+        </div>
+      </form>
+
+      <!-- STEP 2 -->
+      <div v-else key="s2" class="p-5 sm:p-7">
+        <ul class="space-y-3">
+          <TransitionGroup name="list">
+            <li v-for="i in items" :key="i.url"
+                :class="['flex gap-4 rounded-xl p-3 ring-1', i.ok ? 'bg-navy-50/50 ring-navy-100' : 'bg-red-50 ring-red-200']">
+              <div class="relative aspect-video w-28 shrink-0 overflow-hidden rounded-lg bg-navy-900 sm:w-44">
+                <img v-if="i.ok" :src="`https://i.ytimg.com/vi/${i.id}/mqdefault.jpg`" alt="" class="size-full object-cover" referrerpolicy="no-referrer" />
+                <Icon v-else name="alert" class="absolute inset-0 m-auto size-8 text-red-300" />
+                <span v-if="i.ok && i.duration" class="absolute right-1 bottom-1 rounded bg-navy-950/85 px-1.5 py-0.5 text-[11px] font-medium text-white">{{ i.duration_string || formatDuration(i.duration) }}</span>
+                <span v-if="i.live_status === 'is_live'" class="absolute top-1 left-1 flex items-center gap-1 rounded bg-red-600 px-1.5 py-0.5 text-[10px] font-bold text-white"><span class="size-1.5 animate-pulse rounded-full bg-white"></span>LIVE</span>
+              </div>
+              <div class="min-w-0 flex-1">
+                <template v-if="i.ok">
+                  <h3 class="line-clamp-2 text-sm font-semibold text-navy-950 sm:text-base">{{ i.title }}</h3>
+                  <p class="mt-0.5 truncate text-xs text-navy-500">{{ i.uploader }}<template v-if="i.view_count"> · {{ i.view_count.toLocaleString() }} views</template></p>
+                  <div class="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                    <span v-if="LIVE_INFO[i.live_status]" :class="['rounded-full px-2 py-0.5 font-semibold', LIVE_INFO[i.live_status].cls]">{{ LIVE_INFO[i.live_status].label }}</span>
+                    <span v-if="i.heights.length" class="rounded-full bg-navy-100 px-2 py-0.5 font-medium text-navy-700">up to {{ i.heights[0].height }}p</span>
+                    <span v-if="estimate(i)" class="font-medium text-navy-700">≈ {{ formatBytes(estimate(i)) }}</span>
+                  </div>
+                  <p v-if="LIVE_INFO[i.live_status]" class="mt-1.5 text-xs text-navy-500">{{ LIVE_INFO[i.live_status].hint }}</p>
+                </template>
+                <template v-else>
+                  <h3 class="text-sm font-semibold text-red-700">Can’t download this link</h3>
+                  <p class="mt-0.5 text-xs break-all text-red-600">{{ i.error }}</p>
+                  <p class="mt-1 truncate text-xs text-navy-400">{{ i.url }}</p>
+                </template>
+              </div>
+              <button type="button" class="grid size-8 shrink-0 place-items-center rounded-lg text-navy-400 transition hover:bg-white hover:text-red-600" :aria-label="`Remove ${i.title || i.url}`" @click="remove(i.url)">
+                <Icon name="x" class="size-4" />
+              </button>
+            </li>
+          </TransitionGroup>
+        </ul>
+
+        <template v-if="okItems.length">
+          <fieldset class="mt-6">
+            <legend class="mb-2 text-sm font-semibold text-navy-900">Output format</legend>
+            <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <label v-for="f in FORMATS" :key="f.value" class="cursor-pointer">
+                <input v-model="format" type="radio" name="format" :value="f.value" class="peer sr-only" />
+                <div class="flex items-center gap-3 rounded-xl border border-navy-100 bg-white p-3 transition hover:border-navy-300 hover:shadow-md peer-checked:border-navy-600 peer-checked:bg-navy-900 peer-checked:text-white peer-checked:shadow-lg peer-checked:shadow-navy-900/25 peer-focus-visible:ring-4 peer-focus-visible:ring-navy-500/30">
+                  <Icon :name="f.kind" class="size-6 shrink-0 opacity-80" />
+                  <div class="leading-tight"><div class="text-sm font-semibold">{{ f.label }}</div><div class="text-xs opacity-60">{{ f.sub }}</div></div>
+                </div>
+              </label>
+            </div>
+          </fieldset>
+
+          <fieldset class="mt-6">
+            <legend class="mb-2 text-sm font-semibold text-navy-900">{{ isAudio ? 'Audio bitrate' : 'Video quality' }}</legend>
+            <div class="flex flex-wrap gap-2">
+              <label v-for="q in qualities" :key="q.value" class="cursor-pointer">
+                <input v-model="quality" type="radio" name="quality" :value="q.value" class="peer sr-only" />
+                <span class="inline-block rounded-full border border-navy-100 px-4 py-1.5 text-sm font-medium text-navy-700 transition hover:border-navy-400 hover:bg-navy-50 peer-checked:border-navy-700 peer-checked:bg-navy-700 peer-checked:text-white peer-focus-visible:ring-4 peer-focus-visible:ring-navy-500/30">{{ q.label }}</span>
+              </label>
+            </div>
+          </fieldset>
+        </template>
+
+        <div class="mt-7 flex flex-col-reverse items-stretch justify-between gap-3 sm:flex-row sm:items-center">
+          <button type="button" class="inline-flex items-center justify-center gap-1.5 rounded-xl px-4 py-3 text-sm font-semibold text-navy-600 transition hover:bg-navy-50" @click="back">
+            <Icon name="back" class="size-4" /> Edit links
+          </button>
+          <div class="flex flex-col items-stretch gap-3 sm:flex-row sm:items-center">
+            <p v-if="total" class="text-sm text-navy-500">Estimated total <strong class="text-navy-900">≈ {{ formatBytes(total) }}</strong></p>
+            <button type="button" :disabled="!okItems.length || busy" @click="confirm(true)"
+                    title="Add to the In progress list without starting the download"
+                    class="inline-flex items-center justify-center gap-2 rounded-xl border border-navy-200 bg-white px-6 py-3 text-sm font-semibold text-navy-800 transition hover:border-navy-400 hover:bg-navy-50 disabled:cursor-not-allowed disabled:border-navy-100 disabled:text-navy-300 disabled:hover:bg-white">
+              <Icon name="clock" class="size-5" />
+              {{ okItems.length > 1 ? `Add ${okItems.length} to queue` : 'Add to queue' }}
+            </button>
+            <button type="button" :disabled="!okItems.length || busy" @click="confirm(false)"
+                    class="group inline-flex items-center justify-center gap-2 rounded-xl bg-navy-800 px-6 py-3 text-sm font-semibold text-white shadow-lg shadow-navy-900/25 transition hover:-translate-y-0.5 hover:bg-navy-700 disabled:translate-y-0 disabled:cursor-not-allowed disabled:bg-navy-200 disabled:shadow-none">
+              <Icon name="download" class="size-5 transition group-hover:translate-y-0.5" />
+              {{ busy ? 'Queuing…' : okItems.length > 1 ? `Confirm & download ${okItems.length} videos` : 'Confirm & download' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Transition>
+  </div>
+</template>
