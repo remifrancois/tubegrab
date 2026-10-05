@@ -43,3 +43,28 @@ export function formatDuration(sec) {
   const mm = String(m).padStart(h ? 2 : 1, '0'), ss = String(s).padStart(2, '0')
   return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`
 }
+
+const YT_HOST = /^(www\.|m\.|music\.)?(youtube\.com|youtu\.be)$/
+const VIDEO_ID = /^[\w-]{11}$/
+
+/**
+ * Reduce any YouTube link to its canonical video URL:
+ *   https://www.youtube.com/watch?v=VWsmc6IHSRI&t=84s&pp=…  ->  https://www.youtube.com/watch?v=VWsmc6IHSRI
+ * Handles watch, youtu.be, /shorts, /live and /embed links. Anything else is returned unchanged.
+ */
+export function cleanUrl(raw) {
+  const text = (raw || '').trim()
+  let u
+  try { u = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`) } catch { return text }
+  if (!YT_HOST.test(u.hostname)) return text
+  let id = ''
+  if (u.hostname === 'youtu.be') {
+    id = u.pathname.split('/')[1] || ''
+  } else if (u.pathname === '/watch') {
+    id = u.searchParams.get('v') || ''
+  } else {
+    const m = u.pathname.match(/^\/(?:shorts|live|embed)\/([\w-]{11})/)
+    id = m ? m[1] : ''
+  }
+  return VIDEO_ID.test(id) ? `https://www.youtube.com/watch?v=${id}` : text
+}

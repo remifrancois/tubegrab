@@ -28,9 +28,11 @@ const badge = computed(() => ({
   error: ['Failed', 'bg-red-100 text-red-800'],
   cancelled: ['Cancelled', 'bg-slate-200 text-slate-700'],
 }[props.job.status]))
+// Solid colors only: the unlayered .progress-stripes rule overrides any bg-gradient-* utility,
+// which is why the fill used to be transparent (grey bar) while downloading.
 const barColor = computed(() => ({
-  done: 'bg-emerald-500', error: 'bg-red-500', cancelled: 'bg-slate-400',
-}[props.job.status] || 'bg-gradient-to-r from-navy-600 via-navy-400 to-navy-600'))
+  error: 'bg-red-500', cancelled: 'bg-slate-400',
+}[props.job.status] || 'bg-emerald-500'))
 const qLabel = computed(() => {
   const q = props.job.quality
   if (['mp3', 'm4a'].includes(props.job.format)) return q === 'best' ? 'Best' : `${q} kbps`

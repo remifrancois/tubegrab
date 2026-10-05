@@ -1,7 +1,7 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { useStore, toast } from '../composables/useStore'
-import { FORMATS, VIDEO_QUALITIES, AUDIO_QUALITIES, LIVE_INFO, formatBytes, formatDuration } from '../utils'
+import { FORMATS, VIDEO_QUALITIES, AUDIO_QUALITIES, LIVE_INFO, cleanUrl, formatBytes, formatDuration } from '../utils'
 import Icon from './Icon.vue'
 
 const { preview, createJobs } = useStore()
@@ -16,7 +16,21 @@ const busy = ref(false)
 const isAudio = computed(() => ['mp3', 'm4a'].includes(format.value))
 watch(isAudio, () => { quality.value = 'best' })
 
-const list = computed(() => [...new Set(urls.value.split('\n').map((u) => u.trim()).filter(Boolean))])
+const cleaned = ref(0)   // how many links were shortened by the last paste
+const list = computed(() => [...new Set(urls.value.split('\n').map((u) => cleanUrl(u)).filter(Boolean))])
+
+// On paste: strip tracking/time parameters right away so the user sees the clean link.
+function onPaste(e) {
+  const text = e.clipboardData?.getData('text')
+  if (!text) return
+  e.preventDefault()
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+  const out = lines.map(cleanUrl)
+  cleaned.value = out.filter((u, i) => u !== lines[i]).length
+  const ta = e.target
+  ta.setRangeText(out.join('\n'), ta.selectionStart, ta.selectionEnd, 'end')
+  urls.value = ta.value
+}
 const YT = /^https?:\/\/(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\/\S+$/
 const invalid = computed(() => list.value.filter((u) => !YT.test(u)))
 const canFetch = computed(() => list.value.length && list.value.length <= 10 && !invalid.value.length && !loading.value)
@@ -99,11 +113,14 @@ async function confirm(hold = false) {
           <Icon name="link" class="size-4 text-navy-500" /> YouTube links
           <span class="font-normal text-navy-400">— one per line (max 10)</span>
         </label>
-        <textarea id="urls" v-model="urls" rows="3" spellcheck="false"
+        <textarea id="urls" v-model="urls" rows="3" spellcheck="false" @paste="onPaste" @input="cleaned = 0"
                   placeholder="https://www.youtube.com/watch?v=…   (videos, live streams and live replays)"
                   :aria-invalid="invalid.length > 0"
                   class="w-full resize-y rounded-xl border border-navy-100 bg-navy-50/50 px-4 py-3 text-sm text-navy-950 placeholder:text-navy-300 transition focus:border-navy-500 focus:bg-white focus:ring-4 focus:ring-navy-500/15 focus:outline-none aria-invalid:border-red-400 aria-invalid:ring-red-400/15"></textarea>
         <p v-if="invalid.length" class="mt-1.5 text-xs text-red-600">Not a valid YouTube URL: {{ invalid[0] }}</p>
+        <p v-else-if="cleaned" class="mt-1.5 flex items-center gap-1.5 text-xs text-emerald-700" role="status">
+          <Icon name="check" class="size-3.5" /> Cleaned {{ cleaned }} link{{ cleaned > 1 ? 's' : '' }}: tracking and time parameters removed.
+        </p>
         <div class="mt-5 flex justify-end">
           <button type="submit" :disabled="!canFetch"
                   class="inline-flex items-center justify-center gap-2 rounded-xl bg-navy-800 px-6 py-3 text-sm font-semibold text-white shadow-lg shadow-navy-900/25 transition hover:-translate-y-0.5 hover:bg-navy-700 disabled:translate-y-0 disabled:cursor-not-allowed disabled:bg-navy-200 disabled:shadow-none">
