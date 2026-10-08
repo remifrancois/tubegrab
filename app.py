@@ -18,7 +18,9 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from urllib.parse import unquote, urlparse
 
 HOST = "127.0.0.1"  # local only - the app has NO authentication
@@ -145,8 +147,38 @@ def keep_awake(pid):
             pass
 
 
+PARIS = ZoneInfo("Europe/Paris")   # CET in winter, CEST in summer
+TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+
+
+def resolve_window(start_s, end_s):
+    """Turn 'HH:MM' strings (Paris time, either optional) into epoch seconds (start_at, end_at); 0 = unset.
+    A start that has already passed means 'start now'; an end at or before the start is the next day."""
+    now = datetime.now(PARIS)
+
+    def at(s):
+        h, m = map(int, s.split(":"))
+        return now.replace(hour=h, minute=m, second=0, microsecond=0)
+
+    start = at(start_s) if start_s else None
+    end = at(end_s) if end_s else None
+    if start and start <= now:
+        start = None   # already passed: record from now
+    if end:
+        floor = start or now
+        if end <= floor:
+            if start_s and not start and end <= now and at(start_s) < end:
+                raise ValueError("That time window has already ended")
+            end += timedelta(days=1)
+    return (start.timestamp() if start else 0), (end.timestamp() if end else 0)
+
+
+COOKIES_BROWSER = os.environ.get("COOKIES_BROWSER", "").strip()   # e.g. chrome, safari, firefox
+COOKIE_ARGS = ["--cookies-from-browser", COOKIES_BROWSER] if COOKIES_BROWSER else []
+
+
 def build_cmd(url, fmt, quality, live_mode=None, embed=False, subs=""):
-    cmd = [YTDLP, "--newline", "--no-playlist", "--restrict-filenames", "--no-simulate", "--no-quiet",
+    cmd = [YTDLP, *COOKIE_ARGS, "--newline", "--no-playlist", "--restrict-filenames", "--no-simulate", "--no-quiet",
            "--print", "before_dl:META\t%(title)s\t%(uploader)s\t%(duration_string)s\t%(duration)s"
                       "\t%(filesize,filesize_approx)s",
            "--print", "after_move:FILE\t%(filepath)s",
@@ -233,7 +265,11 @@ def run_job(job):
            else "Fetching video info", started=time.time())
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          text=True, bufsize=1, start_new_session=True,
+                         # a server launched in the background inherits SIGINT=ignored, which would
+                         # make "Stop & save" a no-op
+                         preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
                          env={**os.environ, "PYTHONUNBUFFERED": "1"})
+    timer = None
     with jobs_lock:
         procs[jid] = p
         job["_pid"] = p.pid
@@ -289,6 +325,11 @@ def run_job(job):
             job["_dest"] = line.split("Destination:", 1)[1].strip()
             if live_mode:
                 label = "Recording live"
+                limit = (job["end_at"] - time.time()) if job.get("end_at") else job.get("max_minutes", 0) * 60
+                if limit and timer is None:
+                    timer = threading.Timer(max(limit, 1), stop_job, [jid])
+                    timer.daemon = True
+                    timer.start()
             elif audio_only or (streams == 2 and stream_idx == 2):
                 label = "Downloading audio"
             else:
@@ -342,6 +383,8 @@ def run_job(job):
             err_lines.append(line)
         log(f"[job {jid}] {line}")
     rc = p.wait()
+    if timer:
+        timer.cancel()
     with jobs_lock:
         procs.pop(jid, None)
     if shutting_down:
@@ -553,7 +596,8 @@ def state_saver():
         time.sleep(2)
 
 
-def add_job(url, fmt, quality, live_mode=None, hold=False, meta=None, embed=False, subs=""):
+def add_job(url, fmt, quality, live_mode=None, hold=False, meta=None, embed=False, subs="", max_minutes=0,
+            start_at=0, end_at=0):
     """Create a job. With hold=True it is only added to the list ("On hold") until start_job()."""
     global _next_id
     m = ID_RE.search(url)
@@ -570,12 +614,21 @@ def add_job(url, fmt, quality, live_mode=None, hold=False, meta=None, embed=Fals
                      "size": "", "speed": "", "eta": "", "error": "",
                      "live": bool(live_mode), "live_mode": live_mode or "", "elapsed": "",
                      "indeterminate": False, "embed": bool(embed), "subs": subs or "",
+                     "max_minutes": int(max_minutes) if live_mode else 0,
+                     "start_at": start_at if live_mode else 0, "end_at": end_at if live_mode else 0,
                      "retry": 0, "max_retries": MAX_AUTO_RETRIES,
                      "created": time.time(), "started": None, "finished": None}
         job = jobs[jid]
     log(f"[job {jid}] {'HELD' if hold else 'QUEUED'} {url} fmt={fmt} quality={quality} "
         f"live={live_mode or '-'} embed={bool(embed)} subs={subs or '-'}")
-    if not hold:
+    if live_mode and start_at and start_at > time.time():
+        with jobs_lock:
+            job.update(status="held", stage="Scheduled: starts at "
+                       + datetime.fromtimestamp(start_at, PARIS).strftime("%H:%M (Paris time)"))
+        t = threading.Timer(start_at - time.time(), lambda: start_job(jid) if jobs.get(jid, {}).get("status") == "held" else None)
+        t.daemon = True
+        t.start()
+    elif not hold:
         work_q.put(jid)
     notify()
     return job
@@ -837,7 +890,7 @@ def fetch_preview(url):
     if not URL_RE.match(url):
         return {"url": url, "ok": False, "error": "Not a valid YouTube URL"}
     try:
-        r = subprocess.run([YTDLP, "-J", "--no-playlist", "--no-warnings", "--skip-download", "--", url],
+        r = subprocess.run([YTDLP, *COOKIE_ARGS, "-J", "--no-playlist", "--no-warnings", "--skip-download", "--", url],
                            capture_output=True, text=True, timeout=90)
     except subprocess.TimeoutExpired:
         return {"url": url, "ok": False, "error": "Timed out while fetching video info"}
@@ -1130,7 +1183,19 @@ class Handler(BaseHTTPRequestHandler):
         subs = body.get("subs") or ""       # subtitle languages to embed (video only), e.g. "en.*,fr.*"
         if not isinstance(subs, str) or (subs and not SUBS_RE.fullmatch(subs)):
             return self._err(400, "Invalid subtitle languages")
-        self._json({"jobs": [add_job(u, fmt, quality, m, hold, meta, embed, subs)
+        st, et = (body.get("start_time") or ""), (body.get("end_time") or "")
+        if not all(isinstance(x, str) and (not x or TIME_RE.match(x)) for x in (st, et)):
+            return self._err(400, "Invalid time (use HH:MM)")
+        try:
+            start_at, end_at = resolve_window(st, et)
+        except ValueError as e:
+            return self._err(400, str(e))
+        mm = body.get("max_minutes", 0)
+        if isinstance(mm, bool) or not isinstance(mm, int) or not 0 <= mm <= 1440:
+            return self._err(400, "Invalid max duration")
+        max_minutes = mm
+        self._json({"jobs": [add_job(u, fmt, quality, m, hold, meta, embed, subs, max_minutes,
+                             start_at, end_at)
                              for u, m, meta in clean]}, 201)
 
     def _events(self):

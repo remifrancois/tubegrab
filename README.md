@@ -5,6 +5,7 @@ A local web UI for downloading YouTube videos and audio, built on [yt-dlp](https
 - Formats: MP4, MKV (video + audio), MP3, M4A (audio only)
 - Quality: Best, 4K, 1440p, 1080p, 720p, 480p, 360p (audio: Best, 320, 192, 128 kbps)
 - Live streams and live replays (record now, or wait for a scheduled stream)
+- Live time window: set a Start and End in Paris time (CET/CEST) to record only that slice, or a "stop after" duration (default 1 hour); see [Live recordings](#live-recordings)
 - Paste cleaner: tracking and time parameters are stripped from pasted links
 - Review step with size estimate, then **Confirm & download** or **Add to queue** (adds the video on hold, start it later)
 - Live progress, history, library of downloaded files with an in-browser player, and live logs
@@ -47,9 +48,10 @@ Files are saved in `./videos`, logs in `./logs/app.log` (entries older than 48 h
 | `PORT` | `8765` | HTTP port |
 | `MAX_PARALLEL` | `2` | Simultaneous downloads |
 | `MAX_AUTO_RETRIES` | `5` | Automatic retries per job on transient errors |
+| `COOKIES_BROWSER` | (empty) | Browser whose cookies yt-dlp uses (`chrome`, `safari`, `firefox`, ...). Needed when YouTube answers "Sign in to confirm you're not a bot". macOS may ask for Keychain access |
 
 ```bash
-PORT=9000 MAX_PARALLEL=1 python3 app.py
+PORT=9000 MAX_PARALLEL=1 COOKIES_BROWSER=chrome python3 app.py
 ```
 
 ### Frontend development
@@ -58,6 +60,17 @@ PORT=9000 MAX_PARALLEL=1 python3 app.py
 python3 app.py            # backend on :8765
 cd frontend && npm run dev   # Vite on :5173, proxies /api to the backend
 ```
+
+## Live recordings
+
+When a pasted link is live, the form shows a time window (Paris time, CET/CEST):
+
+- **Start** (optional): a later time schedules the job ("Scheduled: starts at 09:00"); it waits, then records. Empty or already passed means record from now. Past parts of a live cannot be fetched
+- **End** (optional): the recording stops and is saved automatically. An end earlier than the start means the next day
+- **Stop after**: used when no End is set (15 min to 4 h, or no limit)
+- **Stop & save** ends a recording at any time and keeps what was captured
+
+Scheduled starts are kept in memory: if the server restarts before the start time, the job stays on hold and must be started manually.
 
 ## Long downloads
 

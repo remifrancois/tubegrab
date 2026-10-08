@@ -71,6 +71,12 @@ const qualities = computed(() => {
 })
 watch(qualities, (q) => { if (!q.some((x) => x.value === quality.value)) quality.value = 'best' })
 
+const maxMinutes = ref(String(prefs.maxMinutes ?? 60))   // live recordings stop by themselves; 0 = no limit
+const startTime = ref('')   // optional, Paris time; empty = start now
+const endTime = ref('')     // optional, Paris time; empty = use the duration below
+const hasLive = computed(() => okItems.value.some((i) => liveMode(i)))
+watch(maxMinutes, (v) => savePrefs({ maxMinutes: Number(v) }))
+
 function liveMode(i) {
   if (i.live_status === 'is_live') return 'record'
   if (i.live_status === 'is_upcoming') return 'wait'
@@ -118,6 +124,9 @@ async function confirm(hold = false) {
       url: i.url, live_mode: liveMode(i), title: i.title, uploader: i.uploader, duration: i.duration_string || '',
     })), format.value, quality.value, hold, {
       embed: embed.value,
+      maxMinutes: hasLive.value ? Number(maxMinutes.value) : 0,
+      startTime: hasLive.value ? startTime.value : '',
+      endTime: hasLive.value ? endTime.value : '',
       subs: subsOn.value && !isAudio.value && subsValid.value ? subsLangs.value.trim() : '',
     })
     urls.value = ''; items.value = []; step.value = 1
@@ -240,6 +249,34 @@ async function confirm(hold = false) {
 
           <fieldset class="mt-6">
             <legend class="mb-2 text-sm font-semibold text-navy-900">Options</legend>
+            <div v-if="hasLive" class="mb-4 rounded-xl bg-navy-50/60 p-3">
+              <p class="text-sm font-medium text-navy-800">Live: record only this window <span class="font-normal text-navy-400">(Paris time, CET/CEST)</span></p>
+              <div class="mt-2 flex flex-wrap items-end gap-4">
+                <div>
+                  <label for="live-start" class="text-xs font-medium text-navy-600">Start</label>
+                  <input id="live-start" v-model="startTime" type="time"
+                         class="mt-1 block rounded-lg border border-navy-100 px-3 py-1.5 text-sm focus:border-navy-500 focus:ring-4 focus:ring-navy-500/15 focus:outline-none" />
+                </div>
+                <div>
+                  <label for="live-end" class="text-xs font-medium text-navy-600">End</label>
+                  <input id="live-end" v-model="endTime" type="time"
+                         class="mt-1 block rounded-lg border border-navy-100 px-3 py-1.5 text-sm focus:border-navy-500 focus:ring-4 focus:ring-navy-500/15 focus:outline-none" />
+                </div>
+                <div v-if="!endTime">
+                  <label for="max-minutes" class="text-xs font-medium text-navy-600">or stop after</label>
+                  <select id="max-minutes" v-model="maxMinutes"
+                          class="mt-1 block rounded-lg border border-navy-100 px-3 py-1.5 text-sm focus:border-navy-500 focus:ring-4 focus:ring-navy-500/15 focus:outline-none">
+                    <option value="15">15 minutes</option>
+                    <option value="30">30 minutes</option>
+                    <option value="60">1 hour</option>
+                    <option value="120">2 hours</option>
+                    <option value="240">4 hours</option>
+                    <option value="0">No limit</option>
+                  </select>
+                </div>
+              </div>
+              <p class="mt-2 text-xs text-navy-400">Leave Start empty to record from now. A later Start waits, then records; a Start already passed means now (past parts of a live cannot be fetched). An End earlier than the start is the next day. Saved automatically.</p>
+            </div>
             <label class="flex cursor-pointer items-start gap-2.5 text-sm text-navy-800">
               <input v-model="embed" type="checkbox" class="mt-0.5 size-4 accent-navy-700" />
               <span>Embed metadata, thumbnail and chapters

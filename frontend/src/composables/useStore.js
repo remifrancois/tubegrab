@@ -91,7 +91,8 @@ export function useStore() {
     async createJobs(items, format, quality, hold = false, opts = {}) {
       const r = await api('/api/jobs', {
         method: 'POST',
-        body: JSON.stringify({ items, format, quality, hold, embed: !!opts.embed, subs: opts.subs || '' }),
+        body: JSON.stringify({ items, format, quality, hold, embed: !!opts.embed, subs: opts.subs || '', max_minutes: opts.maxMinutes || 0,
+          start_time: opts.startTime || '', end_time: opts.endTime || '' }),
       })
       const n = r.jobs.length
       toast(hold ? `${n} video${n > 1 ? 's' : ''} added to the queue (not started)`
