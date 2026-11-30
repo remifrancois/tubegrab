@@ -7,7 +7,7 @@ import PlayerModal from '../components/PlayerModal.vue'
 import DeleteModal from '../components/DeleteModal.vue'
 import RenameModal from '../components/RenameModal.vue'
 
-const { files, deleteFiles, renameFile } = useStore()
+const { files, deleteFiles, renameFile, openFolder } = useStore()
 const query = ref('')
 const playing = ref(null)
 const deleting = ref(null)          // array of file objects to delete
@@ -19,14 +19,26 @@ const selected = ref(new Set())
 const prefs = loadPrefs()
 const sortKey = ref(['date', 'size', 'name'].includes(prefs.sortKey) ? prefs.sortKey : 'date')
 const sortDir = ref(prefs.sortDir === 'asc' ? 'asc' : 'desc')
+const kind = ref(['all', 'video', 'audio'].includes(prefs.libKind) ? prefs.libKind : 'all')
+function setKind(k) { kind.value = k; savePrefs({ libKind: k }) }
 function setSort() { savePrefs({ sortKey: sortKey.value, sortDir: sortDir.value }) }
 function toggleDir() { sortDir.value = sortDir.value === 'asc' ? 'desc' : 'asc'; setSort() }
+async function revealFolder() {
+  try { await openFolder() } catch (e) { toast(e.message, 'error') }
+}
 
 const ext = (n) => n.split('.').pop().toLowerCase()
 const isAudio = (n) => ['mp3', 'm4a', 'opus', 'ogg', 'wav'].includes(ext(n))
+const kindOf = (f) => (isAudio(f.name) ? 'audio' : 'video')
+const counts = computed(() => ({
+  all: files.value.length,
+  video: files.value.filter((f) => kindOf(f) === 'video').length,
+  audio: files.value.filter((f) => kindOf(f) === 'audio').length,
+}))
 const shown = computed(() => {
   const q = query.value.trim().toLowerCase()
-  const list = q ? files.value.filter((f) => f.name.toLowerCase().includes(q)) : [...files.value]
+  const list = files.value.filter((f) => (kind.value === 'all' || kindOf(f) === kind.value)
+    && (!q || f.name.toLowerCase().includes(q)))
   const dir = sortDir.value === 'asc' ? 1 : -1
   const by = {
     date: (a, b) => a.mtime - b.mtime,
@@ -95,9 +107,20 @@ async function doRename(newName) {
                 :aria-label="sortDir === 'asc' ? 'Ascending, click for descending' : 'Descending, click for ascending'" @click="toggleDir">
           {{ sortDir === 'asc' ? '↑ Asc' : '↓ Desc' }}
         </button>
+        <button type="button" class="inline-flex items-center gap-1.5 rounded-lg border border-navy-100 bg-white px-3 py-2 text-sm font-medium text-navy-700 transition hover:bg-navy-50"
+                title="Open the downloads folder in Finder" aria-label="Open downloads folder in Finder" @click="revealFolder">
+          <Icon name="folder" class="size-4" /> Finder
+        </button>
         <input v-model="query" type="search" placeholder="Search files…" aria-label="Search files"
                class="min-w-0 flex-1 rounded-lg border border-navy-100 bg-white px-3 py-2 text-sm focus:border-navy-500 focus:ring-4 focus:ring-navy-500/15 focus:outline-none sm:w-56 sm:flex-none" />
       </div>
+    </div>
+
+    <div class="mb-3 inline-flex rounded-lg bg-white p-1 ring-1 ring-navy-100" role="group" aria-label="Filter by type">
+      <button v-for="k in [['all', 'All'], ['video', 'Videos'], ['audio', 'Audio only']]" :key="k[0]" type="button"
+              :aria-pressed="kind === k[0]"
+              :class="['rounded-md px-3 py-1.5 text-sm font-medium transition', kind === k[0] ? 'bg-navy-700 text-white' : 'text-navy-600 hover:bg-navy-50']"
+              @click="setKind(k[0])">{{ k[1] }} <span class="opacity-70">{{ counts[k[0]] }}</span></button>
     </div>
 
     <div v-if="shown.length" class="mb-2 flex items-center justify-between gap-3 px-1 text-sm">
@@ -113,7 +136,7 @@ async function doRename(newName) {
     </div>
 
     <p v-if="!shown.length" class="rounded-2xl border-2 border-dashed border-navy-200 bg-white/60 py-16 text-center text-sm text-navy-400">
-      <Icon name="library" class="mx-auto mb-2 size-10 text-navy-300" />{{ files.length ? 'No file matches your search.' : 'Nothing here yet. Completed downloads will appear in your library.' }}
+      <Icon name="library" class="mx-auto mb-2 size-10 text-navy-300" />{{ files.length ? 'No file matches your filter or search.' : 'Nothing here yet. Completed downloads will appear in your library.' }}
     </p>
     <ul v-else class="divide-y divide-navy-50 overflow-hidden rounded-2xl bg-white shadow-md shadow-navy-900/5 ring-1 ring-navy-900/5">
       <TransitionGroup name="list">

@@ -10,6 +10,14 @@ Priority: **P1** high value or quick win, **P2** worthwhile, **P3** nice to have
 
 Implemented since this audit: F2 (Start all), F3 pause/resume, F5 (embed metadata, thumbnail, chapters, optional subtitles), F6 (desktop notification), F7 (duplicate detection), U1 (nav labels), U3 (remembered choices), U4 (format-aware size estimate), U5 ("Best" hint), U6 (retry attempt badge), U7 (library sort, bulk delete, total size, plus rename), U8 (Ctrl/Cmd+Enter), U9 (dark mode). Still open: R1-R7, S1-S6, F1, F4, F8, F9, U2.
 
+### Later changes (2026-11-30)
+
+- Truncated download guard: a finished file shorter than the video is deleted (with its source) and re-downloaded. Fixes a 2 h video that was reported done after 11 min.
+- Library: **Open in Finder** button (`POST /api/open-folder`, fixed to `videos/`).
+- Found while debugging: a launchd agent with `KeepAlive` restarts `app.py`, so a hand-started second server caused repeated restarts that killed active downloads. Documented in README.
+- Open: yt-dlp prints `a.addOnDisposeCallback is not a function` from its deno JS-challenge solver on every run. Related to R1 (yt-dlp version).
+
+
 ## Summary
 
 The baseline is solid: localhost-only binding, Host and Origin checks, URLs passed to yt-dlp after `--`, symlink-safe path guard, pinned frontend dependencies, strict CSP, resumable downloads, auto-retry and disk guards. The main gaps are: no authentication, yt-dlp going stale, growing SSE payloads, and no automated tests.

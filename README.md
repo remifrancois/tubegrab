@@ -12,7 +12,7 @@ A local web UI for downloading YouTube videos and audio, built on [yt-dlp](https
 - Queue control: **Add to queue** (on hold), **Start all**, **Pause / Resume**, automatic retries with an "attempt n/5" badge
 - Optional embedded metadata, cover art, chapters and subtitles (needs an extra ffmpeg pass)
 - Duplicate warning when a video is already in the library or the download list
-- Library: sort (date, size, name), search, bulk delete, rename, total size
+- Library: sort (date, size, name), search, bulk delete, rename, total size, and an **Open in Finder** button that reveals the `videos` folder (macOS)
 - Desktop notifications when a download finishes (browser permission, tab must be open), dark mode, remembered format and quality
 - Keyboard: Ctrl/Cmd + Enter in the links box fetches the info
 - Built for long downloads (see [Long downloads](#long-downloads))
@@ -81,11 +81,22 @@ Downloads of several hours (for example 2h30, around 27 GB) are designed to surv
 - Interrupted downloads resume automatically when the server restarts. Live recordings cannot be resumed
 - Stopping the server (Ctrl+C or SIGTERM) stops downloads cleanly; a leftover process from a crash is killed on the next start so two processes never write the same file
 - Disk space is checked before starting (about twice the file size is needed while video and audio are merged) and during the download; a job is aborted when less than 1 GiB is free
+- The finished file's duration is compared with the video's. If yt-dlp reused a truncated resumed download, the bad output and its source are deleted and the job is downloaded again (within `MAX_AUTO_RETRIES`), so a short file is never reported as done
 - On macOS, `caffeinate` keeps the Mac from sleeping while a download runs
 
 Press **Resume** on a failed or cancelled job to continue it, or **Pause** a running download and resume it later.
 
 Note: embedding metadata, cover art or subtitles rewrites the finished file once with ffmpeg. For very large files this takes a few minutes and needs the same free space again; untick the option to skip it.
+
+## Running as a macOS background service
+
+A launchd agent (`local.youtube-downloader`) can keep the server running and restart it after a crash. Run only one instance: a second `python3 app.py` on the same port fails to bind, and the agent's restart then interrupts active downloads. To restart the server, use:
+
+```bash
+launchctl kickstart -k gui/$(id -u)/local.youtube-downloader
+```
+
+Do not start `app.py` by hand while the agent is loaded.
 
 ## Project layout
 

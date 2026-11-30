@@ -129,5 +129,8 @@ export function useStore() {
       return r.name
     },
     loadFiles,
+    async openFolder() {
+      await api('/api/open-folder', { method: 'POST', body: '{}' })
+    },
   }
 }

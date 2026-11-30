@@ -412,6 +412,33 @@ def run_job(job):
             update(job, status="error", stage="Failed", speed="", finished=time.time(),
                    error="Could not finalize the recording")
             log(f"[job {jid}] FAILED (finalize)")
+    elif rc == 0 and not live_mode and (short := output_too_short(job)):
+        # yt-dlp reported success, but the file is shorter than the video (a resumed download was
+        # truncated and reused). Delete the bad output and its sources, then download again.
+        bad = partial_files(job) + [VIDEO_DIR / job["_file"]]
+        for f in bad:
+            f.unlink(missing_ok=True)
+        # The truncated source (.webm/.m4a/.mp4 stream) is named after the video and must go too,
+        # or yt-dlp reports "has already been downloaded" and rebuilds the same short file.
+        for f in VIDEO_DIR.glob(f"*[[]{job['video_id']}[]]*"):
+            if f.is_file() and f.suffix.lower() in (".webm", ".m4a", ".mp4", ".mkv", ".mp3", ".opus", ".aac"):
+                f.unlink(missing_ok=True)
+                bad.append(f)
+        job.pop("_file", None)
+        attempts = job.get("_attempts", 0) + 1
+        job["_attempts"] = attempts
+        log(f"[job {jid}] INCOMPLETE output ({short}), deleted {len(bad)} file(s)")
+        if attempts <= MAX_AUTO_RETRIES:
+            update(job, status="queued", speed="", eta="", error="", retry=attempts,
+                   max_retries=MAX_AUTO_RETRIES, percent=0.0,
+                   stage=f"Incomplete file ({short}), re-downloading (attempt {attempts}/{MAX_AUTO_RETRIES})")
+            t = threading.Timer(RETRY_BACKOFF_S * attempts, work_q.put, args=(jid,))
+            t.daemon = True
+            t.start()
+        else:
+            update(job, status="error", stage="Failed", speed="", eta="", finished=time.time(),
+                   error=f"Downloaded file is incomplete: {short}")
+            log(f"[job {jid}] FAILED (incomplete: {short})")
     elif rc == 0:
         update(job, status="done", stage="Completed", percent=100.0, speed="", eta="",
                finished=time.time())
@@ -471,6 +498,30 @@ def worker():
             log(f"[job {jid}] EXCEPTION {e!r}")
         finally:
             work_q.task_done()
+
+
+def output_too_short(job):
+    """Return a message if the finished file is clearly shorter than the video, else None.
+
+    yt-dlp can report success after reusing a truncated resumed download. Comparing the output
+    duration with the expected one catches that case.
+    """
+    expected = job.get("_duration_s") or 0
+    name = job.get("_file")
+    if not expected or not name or not FFPROBE:
+        return None
+    path = VIDEO_DIR / name
+    if not path.exists():
+        return None
+    got = probe_file(path).get("duration_s") or 0
+    if got and got < expected * 0.95 - 5:
+        return f"{human_duration(got)} of {human_duration(expected)}"
+    return None
+
+
+def human_duration(s):
+    s = int(s)
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 
 def partial_files(job):
@@ -1080,6 +1131,10 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/jobs":
             return self._create_jobs()
+        if path == "/api/open-folder":
+            # Reveal the downloads folder in Finder. Fixed path: the client cannot choose a target.
+            subprocess.Popen(["open", str(VIDEO_DIR)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return self._json({"ok": True})
         m = re.fullmatch(r"/api/jobs/(\d+)/(cancel|retry|stop|start|pause)", path)
         if m:
             jid, action = int(m.group(1)), m.group(2)
