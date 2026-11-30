@@ -415,7 +415,7 @@ def run_job(job):
     elif rc == 0 and not live_mode and (short := output_too_short(job)):
         # yt-dlp reported success, but the file is shorter than the video (a resumed download was
         # truncated and reused). Delete the bad output and its sources, then download again.
-        bad = partial_files(job) + [VIDEO_DIR / job["_file"]]
+        bad = partial_files(job) + ([VIDEO_DIR / job["_file"]] if job.get("_file") else [])
         for f in bad:
             f.unlink(missing_ok=True)
         # The truncated source (.webm/.m4a/.mp4 stream) is named after the video and must go too,
