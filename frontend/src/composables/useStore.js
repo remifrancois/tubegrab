@@ -2,6 +2,7 @@ import { ref, readonly } from 'vue'
 
 const jobs = ref([])
 const files = ref([])
+const info = ref(null)
 const connected = ref(false)
 const toasts = ref([])
 let es = null
@@ -58,6 +59,10 @@ export async function loadFiles() {
   try { files.value = (await api('/api/files')).files } catch { /* ignore */ }
 }
 
+export async function loadInfo() {
+  try { info.value = await api('/api/info') } catch { /* keep the last known values */ }
+}
+
 function connect() {
   es = new EventSource('/api/events')
   es.onopen = () => { connected.value = true }
@@ -81,9 +86,9 @@ function connect() {
 }
 
 export function useStore() {
-  if (!started) { started = true; connect(); loadFiles() }
+  if (!started) { started = true; connect(); loadFiles(); loadInfo() }
   return {
-    jobs: readonly(jobs), files: readonly(files), connected: readonly(connected),
+    jobs: readonly(jobs), files: readonly(files), info: readonly(info), connected: readonly(connected),
     toasts: readonly(toasts), notifyOn: readonly(notifyOn), canNotify, setNotify,
     async preview(urls) {
       return (await api('/api/preview', { method: 'POST', body: JSON.stringify({ urls }) })).items
@@ -129,6 +134,7 @@ export function useStore() {
       return r.name
     },
     loadFiles,
+    loadInfo,
     async openFolder() {
       await api('/api/open-folder', { method: 'POST', body: '{}' })
     },

@@ -1,5 +1,11 @@
 <script setup>
+import { onMounted } from 'vue'
 import Icon from '../components/Icon.vue'
+import { useStore } from '../composables/useStore'
+import { formatBytes } from '../utils'
+
+const { info, loadInfo } = useStore()
+onMounted(loadInfo)
 
 const formats = [
   { name: 'MP4', icon: 'video', kind: 'Video + audio', size: '1080p: ~1.5–3 GB', text: 'Most compatible container. Plays on Mac, iPhone, TVs, browsers and video editors.' },
@@ -41,6 +47,24 @@ const rows = [
       <h1 class="text-2xl font-bold tracking-tight text-navy-900">About</h1>
       <p class="text-sm text-navy-400">Which output format should you pick?</p>
     </div>
+
+    <section class="mb-8 rounded-2xl bg-white p-5 shadow-sm ring-1 ring-navy-100" aria-label="System information">
+      <h2 class="mb-3 text-lg font-semibold text-navy-900">System</h2>
+      <dl class="grid gap-3 text-sm sm:grid-cols-3">
+        <div>
+          <dt class="text-xs font-medium text-navy-400">yt-dlp</dt>
+          <dd class="font-mono text-navy-800">{{ info?.ytdlp ? (info.ytdlp_version || 'version unavailable') : 'Not installed' }}</dd>
+        </div>
+        <div>
+          <dt class="text-xs font-medium text-navy-400">Free disk space</dt>
+          <dd class="text-navy-800">{{ info?.free_bytes ? formatBytes(info.free_bytes) : '—' }}</dd>
+        </div>
+        <div>
+          <dt class="text-xs font-medium text-navy-400">Downloads folder</dt>
+          <dd class="break-all text-navy-800">{{ info?.dir || '—' }}</dd>
+        </div>
+      </dl>
+    </section>
 
     <section class="mb-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-4" aria-label="Output formats">
       <article v-for="f in formats" :key="f.name" class="rounded-2xl bg-white p-5 shadow-sm ring-1 ring-navy-100">

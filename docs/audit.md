@@ -17,6 +17,26 @@ Implemented since this audit: F2 (Start all), F3 pause/resume, F5 (embed metadat
 - Found while debugging: a launchd agent with `KeepAlive` restarts `app.py`, so a hand-started second server caused repeated restarts that killed active downloads. Documented in README.
 - Open: yt-dlp prints `a.addOnDisposeCallback is not a function` from its deno JS-challenge solver on every run. Related to R1 (yt-dlp version).
 
+### Later changes (2026-12-17, Amazon Ergo review)
+
+- S2: malformed/oversized `Content-Length` now returns 400 and closes the connection instead of raising.
+- S3: `X-Frame-Options`, `Referrer-Policy` and `Cross-Origin-Resource-Policy` are sent on every response; API JSON is `no-store`.
+- S6: `npm audit` is clean after upgrading Vite 8.3.2 → 8.4.4.
+- R1 (partial): `/api/info` reports the yt-dlp version and disk space, shown in About. An in-app updater remains open.
+- R2: Python `unittest` and Node `node:test` suites added, with a GitHub Actions workflow.
+- R4: `/videos/` downloads now support Range, so interrupted browser downloads can resume.
+- F4: the review step shows free disk space and warns when the estimated download plus working space does not fit.
+- U2: all modals trap focus, close on Escape, and restore focus to their trigger.
+- Cleanup now uses a per-job artifact manifest, so a truncated MP4 retry cannot delete another
+  completed MKV with the same video ID. Successful jobs with missing/unreadable outputs fail closed.
+- Cancel/retry race fixed: yt-dlp is registered under the jobs lock, and retry waits until the
+  previous run has fully finished. Scheduled jobs are excluded from "Start all"; late manual
+  starts rebase stale live end times. Job-state writes are atomic and serialized.
+- File deletion is limited to direct media files and rejects files used by active downloads.
+- Live M4A uses the selected bitrate; Vite dev proxies `/media` and `/videos`; FLAC/AAC are
+  classified as audio consistently.
+- Still open: R3, R5-R7, S4, S5 and a local-process authentication token (S1). The server remains loopback-only.
+
 
 ## Summary
 

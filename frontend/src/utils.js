@@ -14,6 +14,13 @@ export function timeAgo(ts) {
   return `${Math.floor(s / 86400)} d ago`
 }
 
+export const AUDIO_EXTS = ['mp3', 'm4a', 'opus', 'ogg', 'wav', 'flac', 'aac']
+
+export function isAudioFile(name) {
+  const ext = (name || '').split('.').pop().toLowerCase()
+  return AUDIO_EXTS.includes(ext)
+}
+
 export const FORMATS = [
   { value: 'mp4', label: 'MP4', sub: 'Video + audio', kind: 'video' },
   { value: 'mkv', label: 'MKV', sub: 'Best codecs', kind: 'video' },

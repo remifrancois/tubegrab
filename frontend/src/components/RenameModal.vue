@@ -1,6 +1,7 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import Icon from './Icon.vue'
+import { useDialog } from '../composables/useDialog'
 
 const props = defineProps({ file: { type: Object, required: true }, error: { type: String, default: '' }, busy: Boolean })
 const emit = defineEmits(['close', 'confirm'])
@@ -8,17 +9,17 @@ const emit = defineEmits(['close', 'confirm'])
 const dot = props.file.name.lastIndexOf('.')
 const ext = dot > 0 ? props.file.name.slice(dot) : ''
 const value = ref(dot > 0 ? props.file.name.slice(0, dot) : props.file.name)
+const dialog = ref(null)
 const input = ref(null)
 const changed = computed(() => value.value.trim() && value.value.trim() !== props.file.name.slice(0, dot > 0 ? dot : undefined))
 
+useDialog(dialog, () => emit('close'), input)
+onMounted(() => { input.value?.select() })
 function submit() { if (changed.value && !props.busy) emit('confirm', value.value.trim()) }
-function onKey(e) { if (e.key === 'Escape') emit('close') }
-onMounted(() => { window.addEventListener('keydown', onKey); input.value?.focus(); input.value?.select() })
-onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 </script>
 
 <template>
-  <div class="fixed inset-0 z-50 grid place-items-center bg-navy-950/70 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="ren-title" @click.self="emit('close')">
+  <div ref="dialog" tabindex="-1" class="fixed inset-0 z-50 grid place-items-center bg-navy-950/70 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="ren-title" @click.self="emit('close')">
     <form class="animate-float-in w-full max-w-lg rounded-2xl bg-white p-6 shadow-2xl" @submit.prevent="submit">
       <div class="flex items-start gap-3">
         <span class="grid size-10 shrink-0 place-items-center rounded-full bg-navy-100 text-navy-700"><Icon name="edit" class="size-5" /></span>

@@ -2,6 +2,8 @@
 
 A local web UI for downloading YouTube videos and audio, built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [ffmpeg](https://ffmpeg.org/). Everything runs on your machine.
 
+Built with [Amazon Ergo](https://www.aboutamazon.com/amazon-ergo) and [Kiro CLI](https://kiro.dev) v3.
+
 - Formats: MP4, MKV (video + audio), MP3, M4A (audio only)
 - Quality: Best, 4K, 1440p, 1080p, 720p, 480p, 360p (audio: Best, 320, 192, 128 kbps)
 - Live streams and live replays (record now, or wait for a scheduled stream)
@@ -22,7 +24,7 @@ A local web UI for downloading YouTube videos and audio, built on [yt-dlp](https
 
 - Python 3.9+ (standard library only, no pip packages)
 - `yt-dlp` and `ffmpeg` (includes `ffprobe`) on your PATH
-- Node.js 18+ to build the frontend
+- Node.js 20.19+ or 22.12+ to build the frontend (required by Vite 8)
 
 macOS (Homebrew):
 
@@ -59,6 +61,14 @@ PORT=9000 MAX_PARALLEL=1 COOKIES_BROWSER=chrome python3 app.py
 ```bash
 python3 app.py            # backend on :8765
 cd frontend && npm run dev   # Vite on :5173, proxies /api to the backend
+```
+
+## Tests
+
+```bash
+python3 -m unittest -v        # backend tests (standard library only)
+cd frontend && npm test       # URL cleaner and formatting tests
+cd frontend && npm run build  # production build
 ```
 
 ## Live recordings

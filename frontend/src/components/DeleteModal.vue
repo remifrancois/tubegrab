@@ -1,24 +1,24 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, ref } from 'vue'
 import Icon from './Icon.vue'
 import { formatBytes } from '../utils'
+import { useDialog } from '../composables/useDialog'
 
 const props = defineProps({ files: { type: Array, required: true } })
 const emit = defineEmits(['close', 'confirm'])
 const typed = ref('')
+const dialog = ref(null)
 const input = ref(null)
 const ok = computed(() => typed.value.trim().toLowerCase() === 'delete')
 const many = computed(() => props.files.length > 1)
 const total = computed(() => props.files.reduce((n, f) => n + f.size, 0))
 
+useDialog(dialog, () => emit('close'), input)
 function submit() { if (ok.value) emit('confirm') }
-function onKey(e) { if (e.key === 'Escape') emit('close') }
-onMounted(() => { window.addEventListener('keydown', onKey); input.value?.focus() })
-onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 </script>
 
 <template>
-  <div class="fixed inset-0 z-50 grid place-items-center bg-navy-950/70 p-4 backdrop-blur-sm" role="alertdialog" aria-modal="true" aria-labelledby="del-title" @click.self="emit('close')">
+  <div ref="dialog" tabindex="-1" class="fixed inset-0 z-50 grid place-items-center bg-navy-950/70 p-4 backdrop-blur-sm" role="alertdialog" aria-modal="true" aria-labelledby="del-title" @click.self="emit('close')">
     <form class="animate-float-in w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl" @submit.prevent="submit">
       <div class="flex items-start gap-3">
         <span class="grid size-10 shrink-0 place-items-center rounded-full bg-red-100 text-red-600"><Icon name="trash" class="size-5" /></span>

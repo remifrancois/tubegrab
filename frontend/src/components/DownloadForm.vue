@@ -4,7 +4,7 @@ import { useStore, toast, loadPrefs, savePrefs } from '../composables/useStore'
 import { FORMATS, VIDEO_QUALITIES, AUDIO_QUALITIES, LIVE_INFO, cleanUrl, formatBytes, formatDuration } from '../utils'
 import Icon from './Icon.vue'
 
-const { preview, createJobs, jobs, files } = useStore()
+const { preview, createJobs, jobs, files, info, loadInfo } = useStore()
 const step = ref(1)              // 1 = add links, 2 = review & confirm
 const urls = ref('')
 const items = ref([])
@@ -99,12 +99,22 @@ function estimate(i) {
   return video + audio
 }
 const total = computed(() => okItems.value.reduce((n, i) => n + estimate(i), 0))
+const diskWarning = computed(() => {
+  const free = info.value?.free_bytes
+  if (!free || !total.value) return ''
+  // Video downloads need the streams plus the merged result; keep the same 2 GiB floor as the server.
+  const need = total.value * (isAudio.value ? 1 : 2) + 2 * 1024 ** 3
+  return need > free
+    ? `Estimated ${formatBytes(need)} of temporary disk space is needed, but only ${formatBytes(free)} is free. The server will refuse or stop the download if space runs out.`
+    : ''
+})
 
 async function fetchInfo() {
   if (!canFetch.value) return
   loading.value = true
   try {
-    items.value = await preview(list.value)
+    const [previews] = await Promise.all([preview(list.value), loadInfo()])
+    items.value = previews
     step.value = 2
   } catch (e) {
     toast(e.message, 'error')
@@ -297,15 +307,23 @@ async function confirm(hold = false) {
                 <p v-if="!subsValid" class="mt-1 text-xs text-red-600">Use letters, digits and , . * - _ only (example: en.*,fr.*).</p>
               </div>
             </div>
+            <p v-if="hasLive" class="mt-3 text-xs text-navy-400">Live recordings are saved as captured; metadata and subtitle embedding applies only to regular videos in the batch.</p>
           </fieldset>
         </template>
+
+        <p v-if="diskWarning" class="mt-5 flex items-start gap-2 rounded-xl bg-amber-50 px-4 py-3 text-xs font-medium text-amber-800" role="alert">
+          <Icon name="alert" class="mt-px size-4 shrink-0" />{{ diskWarning }}
+        </p>
 
         <div class="mt-7 flex flex-col-reverse items-stretch justify-between gap-3 sm:flex-row sm:items-center">
           <button type="button" class="inline-flex items-center justify-center gap-1.5 rounded-xl px-4 py-3 text-sm font-semibold text-navy-600 transition hover:bg-navy-50" @click="back">
             <Icon name="back" class="size-4" /> Edit links
           </button>
           <div class="flex flex-col items-stretch gap-3 sm:flex-row sm:items-center">
-            <p v-if="total" class="text-sm text-navy-500">Estimated total <strong class="text-navy-900">≈ {{ formatBytes(total) }}</strong></p>
+            <p v-if="total" class="text-sm text-navy-500">
+              Estimated total <strong class="text-navy-900">≈ {{ formatBytes(total) }}</strong>
+              <span v-if="info?.free_bytes" class="block text-xs text-navy-400">{{ formatBytes(info.free_bytes) }} free on disk</span>
+            </p>
             <button type="button" :disabled="!okItems.length || busy" @click="confirm(true)"
                     title="Add to the In progress list without starting the download"
                     class="inline-flex items-center justify-center gap-2 rounded-xl border border-navy-200 bg-white px-6 py-3 text-sm font-semibold text-navy-800 transition hover:border-navy-400 hover:bg-navy-50 disabled:cursor-not-allowed disabled:border-navy-100 disabled:text-navy-300 disabled:hover:bg-white">

@@ -1,7 +1,7 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { useStore, toast, loadPrefs, savePrefs } from '../composables/useStore'
-import { formatBytes, timeAgo } from '../utils'
+import { formatBytes, timeAgo, isAudioFile } from '../utils'
 import Icon from '../components/Icon.vue'
 import PlayerModal from '../components/PlayerModal.vue'
 import DeleteModal from '../components/DeleteModal.vue'
@@ -28,7 +28,7 @@ async function revealFolder() {
 }
 
 const ext = (n) => n.split('.').pop().toLowerCase()
-const isAudio = (n) => ['mp3', 'm4a', 'opus', 'ogg', 'wav'].includes(ext(n))
+const isAudio = isAudioFile
 const kindOf = (f) => (isAudio(f.name) ? 'audio' : 'video')
 const counts = computed(() => ({
   all: files.value.length,

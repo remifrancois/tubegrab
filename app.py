@@ -17,6 +17,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -69,6 +70,7 @@ MEDIA_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".mp3", ".m4a", ".opus", 
 jobs = {}        # id -> public job dict
 procs = {}       # id -> Popen (internal)
 jobs_lock = threading.Lock()
+state_lock = threading.Lock()   # serializes job-state snapshots and atomic writes
 version = 0      # bumped on every job change; SSE clients wait on `changed`
 changed = threading.Condition()
 log_lock = threading.Lock()
@@ -114,6 +116,17 @@ def update(job, **kw):
 
 def free_bytes():
     return shutil.disk_usage(VIDEO_DIR).free
+
+
+@lru_cache(maxsize=1)
+def ytdlp_version():
+    if not YTDLP:
+        return ""
+    try:
+        r = subprocess.run([YTDLP, "--version"], capture_output=True, text=True, timeout=10)
+        return r.stdout.strip()[:40] if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
 
 
 def kill_group(pid, sig=signal.SIGTERM):
@@ -234,7 +247,8 @@ def finalize_recording(job):
         args = ["-vn", "-c:a", "libmp3lame", "-q:a", "0"] if job["quality"] == "best" \
             else ["-vn", "-c:a", "libmp3lame", "-b:a", AUDIO_QUALITIES[job["quality"]]]
     elif fmt == "m4a":
-        args = ["-vn", "-c:a", "aac", "-b:a", "192k"]
+        bitrate = "256k" if job["quality"] == "best" else AUDIO_QUALITIES[job["quality"]].lower()
+        args = ["-vn", "-c:a", "aac", "-b:a", bitrate]
     else:
         args = ["-c", "copy"]
     muxer = {"mp4": "mp4", "mkv": "matroska", "mp3": "mp3", "m4a": "ipod"}[fmt]
@@ -261,19 +275,24 @@ def run_job(job):
     log(f"[job {jid}] START {' '.join(cmd[1:])}")
     streams, stream_idx = 1, 0
     audio_only = job["format"] in ("mp3", "m4a")
-    update(job, status="fetching", stage="Waiting for the stream" if live_mode == "wait"
-           else "Fetching video info", started=time.time())
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         text=True, bufsize=1, start_new_session=True,
-                         # a server launched in the background inherits SIGINT=ignored, which would
-                         # make "Stop & save" a no-op
-                         preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
-                         env={**os.environ, "PYTHONUNBUFFERED": "1"})
     timer = None
     with jobs_lock:
+        # cancel_job() may have run while the worker was claiming this job. Do not let a cancelled
+        # job spawn yt-dlp, and keep the lock until the process is registered so cancel sees it.
+        if job["status"] not in ("queued", "fetching") or jid in procs:
+            return
+        job.update(status="fetching", stage="Waiting for the stream" if live_mode == "wait"
+                   else "Fetching video info", started=time.time())
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, bufsize=1, start_new_session=True,
+                             # a server launched in the background inherits SIGINT=ignored, which would
+                             # make "Stop & save" a no-op
+                             preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+                             env={**os.environ, "PYTHONUNBUFFERED": "1"})
         procs[jid] = p
         job["_pid"] = p.pid
         job.pop("_abort", None)
+    notify()
     keep_awake(p.pid)
     last_push = 0.0
     last_disk = 0.0
@@ -316,6 +335,7 @@ def run_job(job):
             continue
         if line.startswith("FILE\t"):
             job["_file"] = os.path.basename(line.split("\t", 1)[1].strip())
+            remember_artifact(job, job["_file"])
             continue
         m = re.search(r"Downloading \d+ format\(s\): (\S+)", line)
         if m:
@@ -323,6 +343,7 @@ def run_job(job):
         if line.startswith("[download] Destination:"):
             stream_idx += 1
             job["_dest"] = line.split("Destination:", 1)[1].strip()
+            remember_artifact(job, job["_dest"])
             if live_mode:
                 label = "Recording live"
                 limit = (job["end_at"] - time.time()) if job.get("end_at") else job.get("max_minutes", 0) * 60
@@ -412,33 +433,26 @@ def run_job(job):
             update(job, status="error", stage="Failed", speed="", finished=time.time(),
                    error="Could not finalize the recording")
             log(f"[job {jid}] FAILED (finalize)")
-    elif rc == 0 and not live_mode and (short := output_too_short(job)):
-        # yt-dlp reported success, but the file is shorter than the video (a resumed download was
-        # truncated and reused). Delete the bad output and its sources, then download again.
-        bad = partial_files(job) + ([VIDEO_DIR / job["_file"]] if job.get("_file") else [])
-        for f in bad:
-            f.unlink(missing_ok=True)
-        # The truncated source (.webm/.m4a/.mp4 stream) is named after the video and must go too,
-        # or yt-dlp reports "has already been downloaded" and rebuilds the same short file.
-        for f in VIDEO_DIR.glob(f"*[[]{job['video_id']}[]]*"):
-            if f.is_file() and f.suffix.lower() in (".webm", ".m4a", ".mp4", ".mkv", ".mp3", ".opus", ".aac"):
-                f.unlink(missing_ok=True)
-                bad.append(f)
+    elif rc == 0 and not live_mode and (problem := output_too_short(job)):
+        # yt-dlp reported success, but the output is missing, unreadable, or shorter than the video
+        # (a resumed download was truncated and reused). Remove only this job's artifacts and retry.
+        removed = remove_job_artifacts(job)
         job.pop("_file", None)
+        job.pop("_dest", None)
         attempts = job.get("_attempts", 0) + 1
         job["_attempts"] = attempts
-        log(f"[job {jid}] INCOMPLETE output ({short}), deleted {len(bad)} file(s)")
+        log(f"[job {jid}] INVALID output ({problem}), deleted {removed} file(s)")
         if attempts <= MAX_AUTO_RETRIES:
             update(job, status="queued", speed="", eta="", error="", retry=attempts,
                    max_retries=MAX_AUTO_RETRIES, percent=0.0,
-                   stage=f"Incomplete file ({short}), re-downloading (attempt {attempts}/{MAX_AUTO_RETRIES})")
+                   stage=f"Output problem ({problem}), re-downloading (attempt {attempts}/{MAX_AUTO_RETRIES})")
             t = threading.Timer(RETRY_BACKOFF_S * attempts, work_q.put, args=(jid,))
             t.daemon = True
             t.start()
         else:
             update(job, status="error", stage="Failed", speed="", eta="", finished=time.time(),
-                   error=f"Downloaded file is incomplete: {short}")
-            log(f"[job {jid}] FAILED (incomplete: {short})")
+                   error=f"Downloaded output failed validation: {problem}")
+            log(f"[job {jid}] FAILED (invalid output: {problem})")
     elif rc == 0:
         update(job, status="done", stage="Completed", percent=100.0, speed="", eta="",
                finished=time.time())
@@ -488,6 +502,7 @@ def worker():
                         job = None
                     else:
                         job["status"] = "fetching"
+                        job["_run_active"] = True
                 else:
                     job = None
             if job:
@@ -497,24 +512,35 @@ def worker():
                 update(job, status="error", stage="Failed", error=repr(e)[:300])
             log(f"[job {jid}] EXCEPTION {e!r}")
         finally:
+            if job:
+                with jobs_lock:
+                    job["_run_active"] = False
             work_q.task_done()
 
 
 def output_too_short(job):
-    """Return a message if the finished file is clearly shorter than the video, else None.
+    """Return a problem with a successful job's output, or None when it is usable.
 
     yt-dlp can report success after reusing a truncated resumed download. Comparing the output
-    duration with the expected one catches that case.
+    duration with the expected one catches that case. Missing and unreadable outputs also fail
+    closed instead of being recorded as completed.
     """
-    expected = job.get("_duration_s") or 0
     name = job.get("_file")
-    if not expected or not name or not FFPROBE:
-        return None
+    if not name:
+        return "no output file was recorded"
     path = VIDEO_DIR / name
-    if not path.exists():
-        return None
-    got = probe_file(path).get("duration_s") or 0
-    if got and got < expected * 0.95 - 5:
+    if not path.is_file():
+        return "the output file is missing"
+    expected = job.get("_duration_s") or 0
+    if not expected or not FFPROBE:
+        return None   # nothing to compare against / no validator available
+    info = probe_file(path)
+    if not info:
+        return "ffprobe could not read the output"
+    got = info.get("duration_s") or 0
+    if not got:
+        return "the output duration is unavailable"
+    if got < expected * 0.95 - 5:
         return f"{human_duration(got)} of {human_duration(expected)}"
     return None
 
@@ -539,12 +565,69 @@ def partial_files(job):
     return out
 
 
+def remember_artifact(job, path):
+    """Record an output path reported by yt-dlp so cleanup never guesses by video ID."""
+    name = os.path.basename(path or "")
+    if not name:
+        return
+    artifacts = job.setdefault("_artifacts", [])
+    if name not in artifacts:
+        artifacts.append(name)
+
+
+def job_artifact_files(job):
+    """Files belonging to this job: yt-dlp destinations plus their temporary sidecars.
+
+    Never glob every media file with the same [video_id]: another completed download of the
+    same video may use a different container and must survive this job's cleanup.
+    """
+    names = list(job.get("_artifacts") or [])
+    if job.get("_file"):
+        names.append(job["_file"])
+    if not names:
+        return set(partial_files(job))   # jobs created before per-job manifests existed
+    out = set()
+    meta_exts = {".jpg", ".jpeg", ".png", ".webp", ".vtt", ".srt", ".ytdl", ".part"}
+    for name in names:
+        p = VIDEO_DIR / os.path.basename(name)
+        base = p.with_suffix("").name + "."
+        out.add(p)
+        out.add(Path(str(p) + ".part"))
+        out.add(Path(str(p) + ".ytdl"))
+        out.add(VIDEO_DIR / ("tmp_" + p.name))
+        for f in VIDEO_DIR.iterdir():
+            if not f.is_file() or not f.name.startswith(base):
+                continue
+            if f.suffix.lower() in meta_exts or re.search(r"\.f\d+\.[^.]+$", f.name) \
+                    or ".part-Frag" in f.name or f.name.startswith("tmp_"):
+                out.add(f)
+    return out
+
+
+def remove_job_artifacts(job):
+    """Delete only this job's outputs, never another library entry with the same video ID."""
+    current = job.get("_file")
+    removed = 0
+    for f in job_artifact_files(job):
+        if not f.is_file():
+            continue
+        with lib_lock:
+            protected = f.name in library and f.name != current
+        if protected:
+            continue
+        f.unlink(missing_ok=True)
+        removed += 1
+    return removed
+
+
 def retry_job(jid):
     """Re-queue an unfinished job in place; yt-dlp resumes partial downloads."""
     with jobs_lock:
         job = jobs.get(jid)
         if not job or job["status"] not in ("error", "cancelled"):
             return None
+        if job.get("_run_active") or jid in procs:
+            return None   # the old yt-dlp process is still being reaped; retry in a moment
         job.update(status="queued", stage="Waiting in queue", error="", speed="", eta="",
                    elapsed="", finished=None, started=None, indeterminate=False)
         job.pop("_stopping", None)
@@ -565,21 +648,22 @@ def delete_job(jid, remove_files=True):
         del jobs[jid]
     removed = 0
     if remove_files and job["status"] != "done":
-        for f in partial_files(job):
-            f.unlink(missing_ok=True)
-            removed += 1
+        removed = remove_job_artifacts(job)
     log(f"[job {jid}] DELETED (removed {removed} partial file(s))")
     notify()
     return True
 
 
 def save_state():
-    with jobs_lock:
-        data = {"next_id": _next_id, "jobs": list(jobs.values())}
-    STATE_DIR.mkdir(exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data), encoding="utf-8")
-    tmp.replace(STATE_FILE)
+    # Serialize one consistent snapshot under the lock; concurrent writers are ordered so an
+    # older snapshot can never replace a newer one.
+    with state_lock:
+        with jobs_lock:
+            payload = json.dumps({"next_id": _next_id, "jobs": list(jobs.values())})
+        STATE_DIR.mkdir(exist_ok=True)
+        tmp = STATE_FILE.with_name(f".{STATE_FILE.name}.{os.getpid()}.tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(STATE_FILE)
 
 
 def load_state():
@@ -597,6 +681,8 @@ def load_state():
     killed = False
     for j in data.get("jobs", []):
         pid = j.pop("_pid", None)
+        for key in ("_run_active", "_pausing", "_stopping", "_abort"):
+            j.pop(key, None)
         if pid and j["status"] in ACTIVE_STATES:
             killed = kill_orphan(pid) or killed   # never let two processes write the same .part
         if j["status"] in ACTIVE_STATES:
@@ -694,6 +780,16 @@ def start_job(jid):
         was = job["status"]
         job.update(status="queued", stage="Waiting in queue", retry=0)
         job["_attempts"] = 0
+        if job.get("live_mode"):
+            # A manual start means "record now". Rebase a stale schedule so a restart or a late
+            # click never produces a one-second recording against an end time already in the past.
+            now = time.time()
+            start_at = job.get("start_at") or 0
+            end_at = job.get("end_at") or 0
+            if end_at and end_at <= now:
+                window = end_at - start_at if start_at and end_at > start_at else 0
+                job["end_at"] = now + window if window else 0
+            job["start_at"] = 0
     log(f"[job {jid}] QUEUED ({'resumed from pause' if was == 'paused' else 'released from hold'})")
     work_q.put(jid)
     notify()
@@ -701,8 +797,10 @@ def start_job(jid):
 
 
 def start_all():
+    now = time.time()
     with jobs_lock:
-        ids = sorted(j["id"] for j in jobs.values() if j["status"] == "held")
+        ids = sorted(j["id"] for j in jobs.values() if j["status"] == "held"
+                     and not (j.get("start_at") and j["start_at"] > now))
     return [i for i in ids if start_job(i)]
 
 
@@ -777,8 +875,10 @@ def probe_file(path):
     try:
         r = subprocess.run([FFPROBE, "-v", "error", "-print_format", "json", "-show_format",
                             "-show_streams", str(path)], capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            return {}
         info = json.loads(r.stdout or "{}")
-    except (subprocess.TimeoutExpired, ValueError):
+    except (OSError, subprocess.TimeoutExpired, ValueError):
         return {}
     out = {}
     try:
@@ -1040,6 +1140,17 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # silence default stderr logging
         pass
 
+    def send_response(self, code, message=None):
+        # Applied to every response, including streams and direct file downloads.
+        super().send_response(code, message)
+        for key, value in (
+            ("X-Content-Type-Options", "nosniff"),
+            ("X-Frame-Options", "DENY"),
+            ("Referrer-Policy", "no-referrer"),
+            ("Cross-Origin-Resource-Policy", "same-origin"),
+        ):
+            self.send_header(key, value)
+
     # ---- helpers ----
     def _host_ok(self):
         host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
@@ -1054,7 +1165,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("X-Content-Type-Options", "nosniff")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -1062,13 +1172,23 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def _json(self, obj, code=200):
-        self._send(code, json.dumps(obj), "application/json")
+        self._send(code, json.dumps(obj), "application/json", {"Cache-Control": "no-store"})
 
     def _err(self, code, msg):
         self._json({"error": msg}, code)
 
     def _body(self):
-        length = min(int(self.headers.get("Content-Length") or 0), 100_000)
+        raw = self.headers.get("Content-Length")
+        try:
+            length = int(raw or 0)
+            if length < 0:
+                raise ValueError
+        except ValueError:
+            self.close_connection = True
+            return None
+        if length > 100_000:
+            self.close_connection = True   # do not leave an unread body on a keep-alive connection
+            return None
         try:
             return json.loads(self.rfile.read(length) or b"{}")
         except ValueError:
@@ -1106,7 +1226,14 @@ class Handler(BaseHTTPRequestHandler):
                                   "application/json",
                                   {"Content-Disposition": 'attachment; filename="library.json"'})
             if path == "/api/info":
-                return self._json({"ytdlp": bool(YTDLP), "dir": str(VIDEO_DIR)})
+                usage = shutil.disk_usage(VIDEO_DIR)
+                return self._json({
+                    "ytdlp": bool(YTDLP),
+                    "ytdlp_version": ytdlp_version(),
+                    "dir": str(VIDEO_DIR),
+                    "free_bytes": usage.free,
+                    "total_bytes": usage.total,
+                })
             if path == "/api/events":
                 return self._events()
             if path == "/api/log/stream":
@@ -1187,8 +1314,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True})
         if path.startswith("/api/files/"):
             target = self._safe_video(unquote(path[len("/api/files/"):]))
-            if not target:
+            if not target or target.parent != VIDEO_DIR.resolve() or not _is_media(target):
                 return self._err(404, "Not found")
+            with jobs_lock:
+                in_use = any(j["status"] in ACTIVE_STATES and
+                             (j.get("_file") == target.name or target.name in (j.get("_artifacts") or []))
+                             for j in jobs.values())
+            if in_use:
+                return self._err(409, "This file is being used by an active download")
             target.unlink()
             lib_remove(target.name)
             log(f"[files] DELETED {target.name}")
@@ -1297,45 +1430,45 @@ class Handler(BaseHTTPRequestHandler):
             return target
         return None
 
-    def _serve_video(self, name):
-        target = self._safe_video(name)
-        if not target:
-            return self._err(404, "Not found")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Length", str(target.stat().st_size))
-        self.send_header("Content-Disposition", "attachment")
-        self.end_headers()
-        with target.open("rb") as f:
-            shutil.copyfileobj(f, self.wfile)
+    def _range_bounds(self, size):
+        """Return (start, end) for a satisfiable single Range, False for 416, None for no/ignored Range."""
+        rng = self.headers.get("Range")
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip()) if rng else None
+        if not m or not (m.group(1) or m.group(2)):
+            return None
+        if m.group(1):
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) else size - 1
+        else:  # suffix range: last N bytes
+            start = max(0, size - int(m.group(2)))
+            end = size - 1
+        end = min(end, size - 1)
+        if start > end or start >= size:
+            return False
+        return start, end
 
-    def _serve_media(self, name):
-        """Inline streaming with HTTP Range support (needed for seeking in <video>/<audio>)."""
+    def _serve_file(self, name, download):
         target = self._safe_video(name)
         if not target:
             return self._err(404, "Not found")
         size = target.stat().st_size
-        start, end = 0, size - 1
-        rng = self.headers.get("Range")
-        m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip()) if rng else None
-        if m and (m.group(1) or m.group(2)):
-            if m.group(1):
-                start = int(m.group(1))
-                end = int(m.group(2)) if m.group(2) else size - 1
-            else:  # suffix range: last N bytes
-                start = max(0, size - int(m.group(2)))
-            end = min(end, size - 1)
-            if start > end or start >= size:
-                return self._send(416, b"", "text/plain", {"Content-Range": f"bytes */{size}"})
-        ctype = {".mkv": "video/x-matroska", ".m4a": "audio/mp4"}.get(
-            target.suffix.lower()) or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-        self.send_response(206 if m else 200)
+        bounds = self._range_bounds(size)
+        if bounds is False:
+            return self._send(416, b"", "text/plain", {"Content-Range": f"bytes */{size}"})
+        start, end = bounds or (0, size - 1)
+        if download:
+            ctype = "application/octet-stream"
+        else:
+            ctype = {".mkv": "video/x-matroska", ".m4a": "audio/mp4"}.get(
+                target.suffix.lower()) or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        self.send_response(206 if bounds else 200)
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(end - start + 1))
-        if m:
+        if bounds:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-        self.send_header("X-Content-Type-Options", "nosniff")
+        if download:
+            self.send_header("Content-Disposition", "attachment")
         self.end_headers()
         if self.command == "HEAD":
             return
@@ -1348,6 +1481,14 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
                 left -= len(chunk)
+
+    def _serve_video(self, name):
+        """Download link. Range support lets browsers resume interrupted downloads."""
+        self._serve_file(name, download=True)
+
+    def _serve_media(self, name):
+        """Inline streaming with HTTP Range support (needed for seeking in <video>/<audio>)."""
+        self._serve_file(name, download=False)
 
     def _static(self, path):
         if not DIST.exists():
